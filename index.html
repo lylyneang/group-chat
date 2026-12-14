@@ -46,9 +46,11 @@
       <div id="roomTitle">ក្រុម</div>
       <div id="status">កំពុងភ្ជាប់…</div>
     </div>
-    <button id="btnMembers" class="iconbtn" title="សមាជិក">👥</button>
+    <button id="btnMembers" class="iconbtn" title="សមាជិក">👥<span id="reqBadge" hidden>0</span></button>
     <button id="btnShare" class="iconbtn" title="ចែករំលែក">↗</button>
   </header>
+
+  <div id="reqBanner" hidden></div>
 
   <div id="invite" hidden>
     <div>អញ្ជើញមិត្ត៖ ផ្ញើ <b>link</b> ឬ <b>កូដ</b> នេះទៅគេ</div>
@@ -89,6 +91,6 @@
 <div id="toast" hidden></div>
 
 <script src="mqtt.min.js"></script>
-<script src="app.js?v=7"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>
