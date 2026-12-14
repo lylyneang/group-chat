@@ -27,6 +27,7 @@
   <label class="lbl" for="code">លេខកូដក្រុម (ពីមិត្តរបស់អ្នក)</label>
   <input id="code" type="text" maxlength="16" placeholder="ឧ. K7M2QX9P" autocapitalize="characters" autocomplete="off">
   <button id="btnJoin" class="big">🚪 ចូលក្រុម</button>
+  <button id="btnLast" class="big primary" hidden>↩ ចូលក្រុមចុងក្រោយ</button>
 
   <p class="note">មិនបាច់ចុះឈ្មោះគណនីទេ។ ដាក់ឈ្មោះ រួចបង្កើតក្រុម ឬចូលដោយកូដ។</p>
 </section>
@@ -59,6 +60,8 @@
   </div>
 
   <footer>
+    <button id="btnAttach" class="iconbtn" title="ផ្ញើរូបភាព/ឯកសារ">📎</button>
+    <input id="fileInput" type="file" hidden>
     <input id="input" type="text" maxlength="1000" placeholder="សរសេរសារ…" autocomplete="off">
     <button id="btnSend">ផ្ញើ ➤</button>
   </footer>
@@ -67,6 +70,6 @@
 <div id="toast" hidden></div>
 
 <script src="mqtt.min.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>
