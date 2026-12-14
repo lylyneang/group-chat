@@ -1,7 +1,10 @@
 # ជជែកជាក្រុម — Group Chat
 
 Small free group chat like Messenger/WhatsApp. No account, no server to pay for.
-Static site (GitHub Pages) + public MQTT broker over secure WebSocket.
+Static site (GitHub Pages) + public MQTT brokers over secure WebSocket,
+merged with an ntfy.sh HTTPS transport (POST + Server-Sent Events) for
+networks/browsers that block WebSocket. Same encrypted payloads on both,
+deduped by message id; long payloads split under ntfy's 4096-byte limit.
 Messages are AES-GCM encrypted with a key derived from the room code;
 the room code/link is the password — share only with people you trust.
 History is stored only on each phone (last 100 messages per room).
@@ -19,5 +22,7 @@ History is stored only on each phone (last 100 messages per room).
   from an online member who has it.
 - Vendored dependency pinned: mqtt.min.js (MQTT.js browser bundle)
   SHA-256 b088a7f9045df4e478dbc378f41125066e43d9c602755ee4c5cda0f3e9380ba0
-- Limit: transport is a free public MQTT broker. It sees only ciphertext
-  and hashed topic names, but availability is not guaranteed.
+- Limit: transports are free public relays (MQTT brokers + ntfy.sh). They
+  see only ciphertext and hashed topic names, but availability and ntfy's
+  free daily quota are not guaranteed. Presence over ntfy is throttled;
+  file chunks prefer MQTT and fall back to many small HTTPS posts.
