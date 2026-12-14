@@ -101,6 +101,211 @@ async function decrypt(s) {
   const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, cryptoKey, unb64(ct));
   return JSON.parse(dec.decode(pt));
 }
+/* ---------- owner control ----------
+   Creator device holds an ECDSA owner keypair (private key stored locally,
+   shown as a backup code). Owner broadcasts the approved-member list
+   signed with that key; clients pin the first owner public key they see
+   and ignore messages from non-approved ids. No server: a determined
+   attacker with the room code + a modified client can bypass client-side
+   enforcement — this stops honest clients and casual joiners. */
+let isOwner = false, ownerPriv = null, ownerPubB64 = '', pinnedOwnerPub = '';
+let approvedMembers = new Map();      // id -> name
+let memberListKnown = false, pendingApproval = false;
+let joinReqTimer = null;
+let groupName = '', ownerId = '';
+const joinRequests = new Map();       // id -> name (owner only)
+const rejectedIds = new Set();
+function ownerStoreKey() { return 'gc_owner_' + roomCode; }
+function membersStoreKey() { return 'gc_members_' + roomCode; }
+async function makeOwnerKeys() {
+  const kp = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const jwk = await crypto.subtle.exportKey('jwk', kp.privateKey);
+  const spki = await crypto.subtle.exportKey('spki', kp.publicKey);
+  ownerPriv = kp.privateKey; ownerPubB64 = b64(spki);
+  localStorage.setItem(ownerStoreKey(),
+    JSON.stringify({ jwk, pub: ownerPubB64 }));
+  pinnedOwnerPub = ownerPubB64;
+  localStorage.setItem('gc_ownerpub_' + roomCode, ownerPubB64);
+}
+async function loadOwnerKeys() {
+  try {
+    const s = JSON.parse(localStorage.getItem(ownerStoreKey()) || 'null');
+    if (!s || !s.jwk || !s.pub) return false;
+    ownerPriv = await crypto.subtle.importKey('jwk', s.jwk,
+      { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
+    ownerPubB64 = s.pub; pinnedOwnerPub = s.pub;
+    return true;
+  } catch { return false; }
+}
+function ownerBackupCode() {
+  try { return b64(enc.encode(JSON.stringify(
+    JSON.parse(localStorage.getItem(ownerStoreKey())).jwk))); }
+  catch { return ''; }
+}
+async function restoreOwner(code) {
+  try {
+    const jwk = JSON.parse(dec.decode(unb64(code.trim())));
+    const priv = await crypto.subtle.importKey('jwk', jwk,
+      { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
+    const pub = await crypto.subtle.importKey('jwk',
+      { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
+      { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']);
+    const spki = b64(await crypto.subtle.exportKey('spki', pub));
+    if (pinnedOwnerPub && spki !== pinnedOwnerPub) return false;
+    ownerPriv = priv; ownerPubB64 = spki; pinnedOwnerPub = spki;
+    localStorage.setItem(ownerStoreKey(), JSON.stringify({ jwk, pub: spki }));
+    localStorage.setItem('gc_ownerpub_' + roomCode, spki);
+    return true;
+  } catch { return false; }
+}
+async function ownerSign(obj) {
+  const { osig, sig: _outer, ...rest } = obj;
+  const sig = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, ownerPriv, enc.encode(JSON.stringify(rest)));
+  return { ...rest, osig: b64(sig) };
+}
+async function ownerVerify(m) {
+  if (!m || typeof m.osig !== 'string' || typeof m.ownerPub !== 'string') return false;
+  if (pinnedOwnerPub && m.ownerPub !== pinnedOwnerPub) return false;
+  try {
+    const pub = await crypto.subtle.importKey('spki', unb64(m.ownerPub),
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+    const { osig, sig: _outer, ...rest } = m;   // sig = outer room HMAC, not owner-signed
+    const ok = await crypto.subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' }, pub, unb64(osig),
+      enc.encode(JSON.stringify(rest)));
+    if (ok && !pinnedOwnerPub) {
+      pinnedOwnerPub = m.ownerPub;
+      localStorage.setItem('gc_ownerpub_' + roomCode, pinnedOwnerPub);
+    }
+    return ok;
+  } catch { return false; }
+}
+function cacheMembers() {
+  try { localStorage.setItem(membersStoreKey(),
+    JSON.stringify([...approvedMembers].map(([id, name]) => ({ id, name })))); }
+  catch {}
+}
+function loadCachedMembers() {
+  try { const l = JSON.parse(localStorage.getItem(membersStoreKey()) || '[]');
+    if (Array.isArray(l)) for (const x of l)
+      if (x && typeof x.id === 'string') approvedMembers.set(x.id, x.name || '');
+  } catch {}
+}
+async function broadcastMembers() {
+  if (!isOwner || !ownerPriv) return;
+  const m = await ownerSign({ t: 'members', id: myId, ownerPub: ownerPubB64,
+    groupName,
+    members: [...approvedMembers].map(([id, name]) => ({ id, name })),
+    ts: Date.now() });
+  publish(m);
+}
+function setPending(on) {
+  pendingApproval = on;
+  $('waiting').hidden = !on;
+  $('input').disabled = on; $('btnSend').disabled = on; $('btnAttach').disabled = on;
+  if (on) {
+    const ask = () => publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
+    ask(); clearInterval(joinReqTimer); joinReqTimer = setInterval(ask, 10000);
+  } else clearInterval(joinReqTimer);
+}
+async function applyMembers(m) {
+  if (!(await ownerVerify(m))) return;
+  memberListKnown = true; ownerId = m.id;
+  localStorage.setItem('gc_ownerid_' + roomCode, ownerId);
+  if (typeof m.groupName === 'string' && m.groupName) {
+    groupName = m.groupName.slice(0, 40);
+    localStorage.setItem('gc_groupname_' + roomCode, groupName);
+    $('roomTitle').textContent = '💬 ' + groupName;
+  }
+  approvedMembers = new Map(m.members.map(x => [x.id, x.name || '']));
+  cacheMembers();
+  if (approvedMembers.has(myId)) {
+    if (pendingApproval) {
+      setPending(false); renderHistory(); ntfyPoll();
+      toast('ម្ចាស់ក្រុមបានទទួលអ្នកហើយ 🎉');
+      publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+    }
+  } else if (!isOwner) setPending(true);       // removed or not yet approved
+  renderOwnerPanel(); updateOnline();
+}
+function renderOwnerPanel() {
+  const p = $('ownerPanel');
+  p.replaceChildren();
+  if (isOwner) {
+  const h = document.createElement('div');
+  h.textContent = '👑 ម្ចាស់ក្រុម — សំណើចូលក្រុម (' + joinRequests.size + ')';
+  p.appendChild(h);
+  for (const [id, name] of joinRequests) {
+    const row = document.createElement('div'); row.className = 'row';
+    const s = document.createElement('span'); s.textContent = '🙋 ' + name;
+    const ok = document.createElement('button'); ok.className = 'ok'; ok.textContent = 'ទទួល';
+    ok.onclick = () => approveMember(id);
+    const no = document.createElement('button'); no.className = 'no'; no.textContent = 'បដិសេធ';
+    no.onclick = () => rejectMember(id);
+    row.append(s, ok, no); p.appendChild(row);
+  }
+  }
+  const h2 = document.createElement('div');
+  h2.textContent = '👥 សមាជិក ' + approvedMembers.size + ' នាក់' +
+    (groupName ? ' — ' + groupName : '');
+  p.appendChild(h2);
+  const now = Date.now();
+  for (const [id, name] of approvedMembers) {
+    const row = document.createElement('div'); row.className = 'row';
+    const s = document.createElement('span');
+    const online = id === myId || (peers.has(id) && now - peers.get(id).ts < 100000);
+    s.textContent = (online ? '🟢 ' : '⚪ ') + (name || id) +
+      (id === ownerId ? ' 👑 ម្ចាស់ក្រុម' : '') + (id === myId ? ' (អ្នក)' : '');
+    row.appendChild(s);
+    if (isOwner && id !== myId) {
+      const rm = document.createElement('button'); rm.className = 'no'; rm.textContent = 'ដកចេញ';
+      rm.onclick = () => removeMember(id);
+      row.appendChild(rm);
+    }
+    p.appendChild(row);
+  }
+  if (isOwner) {
+    const rot = document.createElement('button');
+    rot.textContent = '🔄 ប្តូរកូដក្រុមថ្មី (សមាជិកដែលទទួលហើយនឹងផ្លាស់ទៅជាមួយ)';
+    rot.onclick = rotateRoom;
+    p.appendChild(rot);
+  }
+}
+async function approveMember(id) {
+  if (!isOwner) return;
+  approvedMembers.set(id, joinRequests.get(id) || '');
+  joinRequests.delete(id); rejectedIds.delete(id);
+  cacheMembers(); renderOwnerPanel(); await broadcastMembers();
+}
+async function rejectMember(id) {
+  if (!isOwner) return;
+  joinRequests.delete(id); rejectedIds.add(id);
+  renderOwnerPanel();
+  publish(await ownerSign({ t: 'reject', id: myId, ownerPub: ownerPubB64,
+                            target: id, ts: Date.now() }));
+}
+async function removeMember(id) {
+  if (!isOwner) return;
+  approvedMembers.delete(id); peers.delete(id);
+  cacheMembers(); renderOwnerPanel(); await broadcastMembers();
+  toast('បានដកសមាជិកចេញ — ប្តូរកូដក្រុមដើម្បីកាត់សោចាស់');
+}
+async function rotateRoom() {
+  if (!isOwner) return;
+  if (typeof confirm === 'function' &&
+      !confirm('ប្តូរកូដក្រុមថ្មី? សមាជិកដែលទទួលហើយនឹងផ្លាស់ទៅក្រុមថ្មីជាមួយគ្នា។')) return;
+  const code = newCode();
+  const members = [...approvedMembers].map(([id, name]) => ({ id, name }));
+  await publish(await ownerSign({ t: 'rotate', id: myId, ownerPub: ownerPubB64,
+                                  newCode: code, members, ts: Date.now() }));
+  localStorage.setItem('gc_owner_' + code, localStorage.getItem(ownerStoreKey()));
+  localStorage.setItem('gc_members_' + code, JSON.stringify(members));
+  localStorage.setItem('gc_ownerpub_' + code, ownerPubB64);
+  toast('បានប្តូរកូដក្រុមថ្មី: ' + code);
+  enterRoom(code, false);
+}
 function newCode() {
   const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // no confusing 0/O/1/I/L
   const r = crypto.getRandomValues(new Uint8Array(16));
@@ -129,7 +334,7 @@ function rateOk(id, limit, windowMs) {
 }
 function validMsg(m) {
   if (!m || typeof m !== 'object') return false;
-  if (!['msg','join','leave','presence','hist','fchunk','filereq'].includes(m.t)) return false;
+  if (!['msg','join','leave','presence','hist','fchunk','filereq','joinreq','members','reject','rotate'].includes(m.t)) return false;
   if (typeof m.id !== 'string' || m.id.length > 40) return false;
   if (m.name !== undefined && (typeof m.name !== 'string' || m.name.length > 24)) return false;
   if (typeof m.ts !== 'number' || Math.abs(Date.now() - m.ts) > 7 * 864e5) return false;
@@ -153,6 +358,14 @@ function validMsg(m) {
         ((typeof x.text === 'string' && x.text.length <= 1000) ||
          (['img','file'].includes(x.kind) && x.size <= 2097152 && !fileBlocked(x.fname, x.mime)))))) return false;
   if (m.t === 'filereq' && (typeof m.mid !== 'string' || m.mid.length > 80)) return false;
+  if (m.t === 'members' && ((m.groupName !== undefined &&
+        (typeof m.groupName !== 'string' || m.groupName.length > 40)) ||
+      !Array.isArray(m.members) || m.members.length > 200 ||
+      !m.members.every(x => x && typeof x.id === 'string' && x.id.length <= 40 &&
+        (x.name === undefined || (typeof x.name === 'string' && x.name.length <= 24))))) return false;
+  if (m.t === 'reject' && (typeof m.target !== 'string' || m.target.length > 40)) return false;
+  if (m.t === 'rotate' && (typeof m.newCode !== 'string' ||
+      !/^[A-Z0-9]{6,20}$/.test(m.newCode) || !Array.isArray(m.members))) return false;
   return true;
 }
 
@@ -260,7 +473,8 @@ function updateOnline() {
   for (const [id, p] of peers) if (now - p.ts > 100000) peers.delete(id);
   const n = peers.size + 1;
   if (!anyConnected()) { setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false); return; }
-  setStatus('● អនឡាញ ' + n + ' នាក់ · កូដ ' + roomCode, true);
+  const total = memberListKnown ? approvedMembers.size : n;
+  setStatus('● សមាជិក ' + total + ' នាក់ · អនឡាញ ' + n + ' · កូដ ' + roomCode, true);
 }
 
 /* ---------- MQTT ---------- */
@@ -412,7 +626,11 @@ async function onPayload(payload, fromPoll) {
     let m; try { m = await decrypt(payload); } catch { return; }
     if (!(await verifyObj(m))) return;                 // forged/unsigned: drop
     if (!validMsg(m)) return;
-    if (fromPoll && !['msg', 'hist', 'fchunk'].includes(m.t)) return;  // stale presence
+    if (fromPoll && !['msg', 'hist', 'fchunk', 'members', 'rotate'].includes(m.t)) return;
+    // Drop before dedupe so approval + re-poll can still deliver these.
+    if (pendingApproval && ['msg', 'hist', 'fchunk'].includes(m.t)) return;
+    if (memberListKnown && ['msg', 'hist', 'fchunk'].includes(m.t) &&
+        !approvedMembers.has(m.id)) return;
     const dk = dedupeKey(m);                            // same msg via several transports
     if (seenMsgs.has(dk)) return;
     seenMsgs.add(dk);
@@ -420,6 +638,36 @@ async function onPayload(payload, fromPoll) {
     if (m.id !== myId && m.t === 'msg' && !rateOk(m.id, 20, 10000)) return;      // anti-spam
     if (m.id !== myId && m.t === 'fchunk' && !rateOk(m.id + ':f', 400, 60000)) return;
     if (m.id === myId && m.t !== 'hist') return;
+    if (m.t === 'members') { await applyMembers(m); return; }
+    if (m.t === 'joinreq') {
+      if (isOwner && !approvedMembers.has(m.id) && !rejectedIds.has(m.id)) {
+        const isNew = !joinRequests.has(m.id);
+        joinRequests.set(m.id, m.name || ''); renderOwnerPanel();
+        $('ownerPanel').hidden = false;
+        if (isNew) toast('🙋 ' + (m.name || '') + ' សុំចូលក្រុម');
+      }
+      return;
+    }
+    if (m.t === 'reject') {
+      if (m.target === myId && await ownerVerify(m)) {
+        setPending(true);
+        const wp = $('waiting').querySelector('p'); if (wp) wp.textContent = 'ម្ចាស់ក្រុមបានបដិសេធ — អ្នកចូលក្រុមនេះមិនបានទេ';
+        clearInterval(joinReqTimer);
+      }
+      return;
+    }
+    if (m.t === 'rotate') {
+      if (await ownerVerify(m) && m.members.some(x => x.id === myId)) {
+        localStorage.setItem('gc_members_' + m.newCode, JSON.stringify(m.members));
+        localStorage.setItem('gc_ownerpub_' + m.newCode, m.ownerPub);
+        if (groupName) localStorage.setItem('gc_groupname_' + m.newCode, groupName);
+        toast('ម្ចាស់ក្រុមបានប្តូរកូដក្រុមថ្មី — កំពុងផ្លាស់ទៅ…');
+        enterRoom(m.newCode, false);
+      }
+      return;
+    }
+    // Owner enforcement for presence/join/leave/filereq too.
+    if (memberListKnown && !approvedMembers.has(m.id)) return;
     if (m.t === 'msg') { peers.set(m.id, { name: m.name, ts: Date.now() }); addMsg(m); updateOnline(); queuePublishHistory(); }
     else if (m.t === 'hist') { histReady = true; clearTimeout(histTimer); if (Array.isArray(m.msgs)) await mergeRemoteHistory(m.msgs); }
     else if (m.t === 'fchunk') { if (m.id !== myId) await onFileChunk(m); }
@@ -433,14 +681,24 @@ async function onPayload(payload, fromPoll) {
       peers.set(m.id, { name: m.name, ts: Date.now() });
       addSystem(m.name + ' បានចូលក្រុម 👋'); updateOnline();
       publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+      if (isOwner) broadcastMembers();
     }
     else if (m.t === 'leave') { peers.delete(m.id); addSystem(m.name + ' បានចាកចេញ'); updateOnline(); }
 }
 
 async function enterRoom(code, created) {
   myName = $('name').value.trim();
-  if (!myName) { toast('សូមដាក់ឈ្មោះរបស់អ្នកសិន'); $('name').focus(); return; }
+  if (!myName) { toast('សូមដាក់ឈ្មោះខ្លួនឯងសិន'); $('name').focus(); return; }
+  if (created && !$('groupName').value.trim()) {
+    toast('សូមដាក់ឈ្មោះក្រុមសិន'); $('groupName').focus(); return;
+  }
   localStorage.setItem('gc_name', myName);
+  // reset previous room transports (rotate / re-enter)
+  clearInterval(presenceTimer); clearInterval(joinReqTimer);
+  if (ntfyES) { try { ntfyES.close(); } catch {} ntfyES = null; ntfyUp = false; }
+  for (const c of clients) { try { c.end(true); } catch {} }
+  clients = []; joined = false; peers.clear(); histReady = false;
+  joinRequests.clear(); rejectedIds.clear();
   roomCode = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (roomCode.length < 6) { toast('កូដក្រុមមិនត្រឹមត្រូវ'); return; }
   cryptoKey = await makeKey(roomCode);
@@ -450,18 +708,38 @@ async function enterRoom(code, created) {
   localStorage.setItem('gc_last_room', roomCode);
   localStorage.setItem('gc_autojoin', '1');
   history.replaceState(null, '', '?room=' + roomCode);
+  // owner state
+  approvedMembers = new Map(); memberListKnown = false;
+  pinnedOwnerPub = localStorage.getItem('gc_ownerpub_' + roomCode) || '';
+  groupName = created ? $('groupName').value.trim().slice(0, 40)
+                      : (localStorage.getItem('gc_groupname_' + roomCode) || '');
+  if (groupName) localStorage.setItem('gc_groupname_' + roomCode, groupName);
+  isOwner = await loadOwnerKeys();
+  if (created && !isOwner) { await makeOwnerKeys(); isOwner = true; ownerId = myId; }
+  loadCachedMembers();
+  ownerId = localStorage.getItem('gc_ownerid_' + roomCode) || '';
+  if (isOwner) {
+    ownerId = myId;
+    approvedMembers.set(myId, myName); memberListKnown = true; cacheMembers();
+  }
   $('home').hidden = true; $('chat').hidden = false;
-  $('roomTitle').textContent = '💬 ក្រុម ' + roomCode;
+  $('roomTitle').textContent = '💬 ' + (groupName || ('ក្រុម ' + roomCode));
   $('roomCode').textContent = roomCode;
-  $('invite').hidden = !created;
+  $('invite').hidden = !isOwner;                 // only owner invites
+  $('btnShare').hidden = !isOwner;
+  renderOwnerPanel(); $('ownerPanel').hidden = true;
   renderHistory();
-  addSystem(created ? 'ក្រុមថ្មីរួចរាល់ 🎉 អញ្ជើញមិត្តដោយ link ឬកូដខាងលើ'
-                    : 'បានចូលក្រុម ' + roomCode);
+  addSystem(created ? 'ក្រុម «' + groupName + '» រួចរាល់ 🎉 អ្នកជាម្ចាស់ក្រុម អញ្ជើញមិត្តដោយ link ឬកូដខាងលើ'
+                    : 'បានចូលក្រុម ' + (groupName || roomCode));
   connect();
+  if (isOwner) { setPending(false); broadcastMembers(); }
+  else if (approvedMembers.has(myId)) setPending(false);
+  else setPending(true);                          // wait for owner approval
   $('input').focus();
 }
 
 async function send() {
+  if (pendingApproval) { toast('កំពុងរង់ចាំម្ចាស់ក្រុមទទួល…'); return; }
   const text = $('input').value.trim(); if (!text) return;
   if (!rateOk(myId + ':send', 15, 5000)) { toast('ផ្ញើលឿនពេក — រង់ចាំបន្តិច'); return; }
   $('input').value = '';
@@ -488,6 +766,7 @@ async function compressImage(file) {
 }
 async function sendAttachment(file) {
   if (!file) return;
+  if (pendingApproval) { toast('កំពុងរង់ចាំម្ចាស់ក្រុមទទួល…'); return; }
   if (!anyConnected()) { toast('មិនទាន់ភ្ជាប់ទេ — រង់ចាំបន្តិច'); return; }
   const isImg = file.type.startsWith('image/');
   let blob = file, fname = safeFname(file.name || (isImg ? 'photo.jpg' : 'file'));
@@ -517,13 +796,17 @@ async function copyText(t, okMsg) {
    A saved name (entered by the user before) counts; invite links and
    auto-join never bypass an empty name field. */
 function refreshNameGate() {
-  const ok = $('name').value.trim().length > 0;
-  for (const id of ['btnCreate', 'btnJoin', 'btnLast']) {
-    const b = $(id); b.disabled = !ok; b.style.opacity = ok ? '' : '0.45';
+  const okName = $('name').value.trim().length > 0;
+  const okGroup = $('groupName').value.trim().length > 0;
+  $('btnCreate').disabled = !(okName && okGroup);
+  $('btnCreate').style.opacity = okName && okGroup ? '' : '0.45';
+  for (const id of ['btnJoin', 'btnLast']) {
+    const b = $(id); b.disabled = !okName; b.style.opacity = okName ? '' : '0.45';
   }
-  const hint = $('nameHint'); if (hint) hint.hidden = ok;
+  const hint = $('nameHint'); if (hint) hint.hidden = okName;
 }
 $('name').addEventListener('input', refreshNameGate);
+$('groupName').addEventListener('input', refreshNameGate);
 $('btnCreate').onclick = () => enterRoom(newCode(), true);
 $('btnJoin').onclick = () => enterRoom($('code').value, false);
 $('code').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnJoin').click(); });
@@ -533,10 +816,34 @@ $('fileInput').addEventListener('change', e => { sendAttachment(e.target.files[0
 $('input').addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
 document.querySelectorAll('#emojis button').forEach(b =>
   b.onclick = () => { $('input').value += b.textContent; $('input').focus(); });
+$('btnMembers').onclick = () => {
+  renderOwnerPanel();
+  $('ownerPanel').hidden = !$('ownerPanel').hidden;
+};
+$('btnCopyOwner').onclick = () => copyText(ownerBackupCode(), 'បានចម្លងលេខម្ចាស់ ✓ រក្សាទុកឲ្យសុវត្ថិភាព');
+$('btnClaim').onclick = async () => {
+  if (pinnedOwnerPub || memberListKnown) { toast('ក្រុមនេះមានម្ចាស់ហើយ'); return; }
+  await makeOwnerKeys(); isOwner = true; ownerId = myId;
+  approvedMembers.set(myId, myName); memberListKnown = true; cacheMembers();
+  $('invite').hidden = false; $('btnShare').hidden = false;
+  setPending(false); renderOwnerPanel(); broadcastMembers();
+  toast('👑 អ្នកជាម្ចាស់ក្រុមនេះហើយ');
+};
+$('btnRestoreOwner').onclick = async () => {
+  const code = prompt('ដាក់លេខសម្ងាត់ម្ចាស់:');
+  if (!code) return;
+  if (await restoreOwner(code)) {
+    isOwner = true; ownerId = myId; approvedMembers.set(myId, myName);
+    memberListKnown = true; cacheMembers();
+    $('invite').hidden = false; $('btnShare').hidden = false;
+    setPending(false); renderOwnerPanel(); broadcastMembers();
+    toast('👑 បានស្តារសិទ្ធិម្ចាស់ក្រុម');
+  } else toast('លេខម្ចាស់មិនត្រឹមត្រូវ');
+};
 $('btnCopyCode').onclick = () => copyText(roomCode, 'បានចម្លងកូដ ✓');
 $('btnCopyLink').onclick = () => copyText(roomLink(), 'បានចម្លង link ✓');
 $('btnShare').onclick = async () => {
-  const data = { title: 'ជជែកជាក្រុម', text: 'ចូលក្រុមជជែករបស់ខ្ញុំ កូដ: ' + roomCode, url: roomLink() };
+  const data = { title: 'ជជែកជាក្រុម', text: 'ចូលក្រុម «' + (groupName || roomCode) + '» កូដ: ' + roomCode, url: roomLink() };
   if (navigator.share) { try { await navigator.share(data); } catch {} }
   else copyText(roomLink(), 'បានចម្លង link ✓');
 };
@@ -570,4 +877,4 @@ if (qRoom) {
 } else if (lastRoom && localStorage.getItem('gc_autojoin') === '1' && $('name').value.trim()) {
   enterRoom(lastRoom, false);   // reopening the app returns to the last group
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=6').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=7').catch(() => {});
