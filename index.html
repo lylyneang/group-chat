@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b1220">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' wss://mqtt.eclipseprojects.io:443 wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://test.mosquitto.org:8081 wss://broker.connectmq.com:8084; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' https://ntfy.sh wss://mqtt.eclipseprojects.io:443 wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://test.mosquitto.org:8081 wss://broker.connectmq.com:8084; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
 <meta http-equiv="X-Content-Type-Options" content="nosniff">
 <meta name="referrer" content="no-referrer">
 <title>ជជែកជាក្រុម — Group Chat</title>
@@ -22,6 +22,7 @@
 
   <label class="lbl" for="name">ឈ្មោះរបស់អ្នក</label>
   <input id="name" type="text" maxlength="24" placeholder="ឧ. ណាង" autocomplete="name">
+  <p class="note" id="nameHint">⚠️ ដាក់ឈ្មោះរបស់អ្នកសិន ទើបបង្កើត ឬចូលក្រុមបាន</p>
 
   <button id="btnCreate" class="big primary">➕ បង្កើតក្រុមថ្មី</button>
 
@@ -73,6 +74,6 @@
 <div id="toast" hidden></div>
 
 <script src="mqtt.min.js"></script>
-<script src="app.js?v=5"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>
