@@ -6,18 +6,30 @@
    sees ciphertext. The room code/link is the password: share it only
    with people you trust. */
 const $ = id => document.getElementById(id);
+/* Connect to ALL free brokers at once and publish/subscribe on each.
+   Why: some networks/browsers block non-443 ports, and clients that fall
+   back to *different* brokers would never see each other. Multi-broker
+   with message-id dedupe means any one reachable broker carries the room.
+   Eclipse on port 443 first: passes almost every firewall/proxy. */
 const BROKERS = [
+  'wss://mqtt.eclipseprojects.io:443/mqtt',
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
-  'wss://test.mosquitto.org:8081/mqtt'
+  'wss://test.mosquitto.org:8081/mqtt',
+  'wss://broker.connectmq.com:8084/mqtt'
 ];
+const SESSION = Math.random().toString(36).slice(2, 8);  // unique per tab/app open
+const seenMsgs = new Set();   // dedupe copies arriving via several brokers
+function dedupeKey(m) {
+  return m.t + '|' + m.id + '|' + (m.mid || '') + '|' + m.ts + '|' + (m.idx ?? '');
+}
 const enc = new TextEncoder(), dec = new TextDecoder();
 let myId = localStorage.getItem('gc_uid');
 if (!myId) { myId = Math.random().toString(36).slice(2, 10) + Date.now().toString(36); localStorage.setItem('gc_uid', myId); }
-let client = null, roomCode = '', myName = '', topic = '', cryptoKey = null, hmacKey = null;
+let clients = [], roomCode = '', myName = '', topic = '', cryptoKey = null, hmacKey = null;
 const rateMap = new Map();  // sender id -> [timestamps]
 let peers = new Map();          // id -> {name, ts}
-let presenceTimer = null, brokerIdx = 0, joined = false;
+let presenceTimer = null, joined = false;
 let histTopic = '', histReady = false, histTimer = null, histPublishTimer = null;
 const incomingFiles = new Map();   // mid -> {parts:[], total, meta}
 function idb() {
@@ -155,11 +167,11 @@ function renderHistory() {
   loadHistory().forEach(m => addMsg(m, false));
 }
 async function publishHistory() {
-  if (!client || !client.connected || !histReady) return;
+  if (!histReady || !clients.some(c => c.connected)) return;
   const msgs = loadHistory().slice(-50);
   if (!msgs.length) return;
-  client.publish(histTopic, await encrypt(await signObj({ t: 'hist', id: myId, msgs, ts: Date.now() })),
-                 { qos: 1, retain: true });
+  const payload = await encrypt(await signObj({ t: 'hist', id: myId, msgs, ts: Date.now() }));
+  for (const c of clients) if (c.connected) c.publish(histTopic, payload, { qos: 1, retain: true });
 }
 function queuePublishHistory() {
   clearTimeout(histPublishTimer);
@@ -236,6 +248,8 @@ function updateOnline() {
   const now = Date.now();
   for (const [id, p] of peers) if (now - p.ts > 14000) peers.delete(id);
   const n = peers.size + 1;
+  const up = clients.filter(c => c.connected).length;
+  if (!up) { setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false); return; }
   setStatus('● អនឡាញ ' + n + ' នាក់ · កូដ ' + roomCode, true);
 }
 
@@ -263,36 +277,56 @@ async function onFileChunk(m) {
   refreshAttach(m.mid);
 }
 async function publish(obj) {
-  if (!client || !client.connected) return;
-  client.publish(topic, await encrypt(await signObj(obj)), { qos: 1 });
+  const up = clients.filter(c => c.connected);
+  if (!up.length) return;
+  const payload = await encrypt(await signObj(obj));
+  for (const c of up) c.publish(topic, payload, { qos: 1 });
 }
+function anyConnected() { return clients.some(c => c.connected); }
 function connect() {
   setStatus('កំពុងភ្ជាប់…', false);
-  client = mqtt.connect(BROKERS[brokerIdx], {
-    clientId: 'gc_' + myId, clean: true, connectTimeout: 8000,
-    reconnectPeriod: 3000, keepalive: 30
-  });
-  let everConnected = false;
-  client.on('connect', async () => {
-    everConnected = true;
-    histReady = false;
-    client.subscribe([topic, histTopic], { qos: 1 });
-    clearTimeout(histTimer);
-    histTimer = setTimeout(() => { histReady = true; queuePublishHistory(); }, 1800);
-    updateOnline();
-    if (!joined) { joined = true; publish({ t: 'join', id: myId, name: myName, ts: Date.now() }); }
-    publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
-    clearInterval(presenceTimer);
-    presenceTimer = setInterval(() => {
-      publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+  clients = BROKERS.map((url, i) => {
+    const c = mqtt.connect(url, {
+      clientId: 'gc_' + myId + '_' + SESSION + '_' + i,
+      clean: true, connectTimeout: 10000,
+      reconnectPeriod: 4000, keepalive: 30
+    });
+    c.on('connect', () => {
+      c.subscribe([topic, histTopic], { qos: 1 });
+      if (!histReady) {
+        clearTimeout(histTimer);
+        histTimer = setTimeout(() => { histReady = true; queuePublishHistory(); }, 1800);
+      }
       updateOnline();
-    }, 5000);
+      if (!joined) {
+        joined = true;
+        publish({ t: 'join', id: myId, name: myName, ts: Date.now() });
+        clearInterval(presenceTimer);
+        presenceTimer = setInterval(() => {
+          publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+          updateOnline();
+        }, 5000);
+      }
+      publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+    });
+    c.on('message', onMqttMessage);
+    const down = () => { if (!anyConnected()) setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false); else updateOnline(); };
+    c.on('reconnect', down);
+    c.on('close', down);
+    c.on('offline', down);
+    c.on('error', () => {});   // mqtt.js retries on its own; other brokers carry on
+    return c;
   });
-  client.on('message', async (tp, payload) => {
+}
+async function onMqttMessage(tp, payload) {
     if (payload.length > 262144) return;               // oversized: drop
     let m; try { m = await decrypt(payload.toString()); } catch { return; }
     if (!(await verifyObj(m))) return;                 // forged/unsigned: drop
     if (!validMsg(m)) return;
+    const dk = dedupeKey(m);                            // same msg via several brokers
+    if (seenMsgs.has(dk)) return;
+    seenMsgs.add(dk);
+    if (seenMsgs.size > 4000) seenMsgs.clear();
     if (m.id !== myId && m.t === 'msg' && !rateOk(m.id, 20, 10000)) return;      // anti-spam
     if (m.id !== myId && m.t === 'fchunk' && !rateOk(m.id + ':f', 400, 60000)) return;
     if (m.id === myId && m.t !== 'hist') return;
@@ -311,14 +345,6 @@ function connect() {
       publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
     }
     else if (m.t === 'leave') { peers.delete(m.id); addSystem(m.name + ' បានចាកចេញ'); updateOnline(); }
-  });
-  client.on('reconnect', () => setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false));
-  client.on('error', () => {
-    if (!everConnected && brokerIdx < BROKERS.length - 1) {
-      brokerIdx++; try { client.end(true); } catch {}
-      connect();   // try next free broker
-    }
-  });
 }
 
 async function enterRoom(code, created) {
@@ -351,7 +377,7 @@ async function send() {
   const m = { t: 'msg', mid: myId + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
               id: myId, name: myName, text, ts: Date.now() };
   addMsg(m); queuePublishHistory();
-  if (!client || !client.connected) { toast('មិនទាន់ភ្ជាប់ទេ — សារមិនទាន់បានផ្ញើ'); return; }
+  if (!anyConnected()) { toast('មិនទាន់ភ្ជាប់ទេ — សារមិនទាន់បានផ្ញើ'); return; }
   publish(m);
 }
 async function compressImage(file) {
@@ -371,7 +397,7 @@ async function compressImage(file) {
 }
 async function sendAttachment(file) {
   if (!file) return;
-  if (!client || !client.connected) { toast('មិនទាន់ភ្ជាប់ទេ — រង់ចាំបន្តិច'); return; }
+  if (!anyConnected()) { toast('មិនទាន់ភ្ជាប់ទេ — រង់ចាំបន្តិច'); return; }
   const isImg = file.type.startsWith('image/');
   let blob = file, fname = safeFname(file.name || (isImg ? 'photo.jpg' : 'file'));
   if (fileBlocked(fname, file.type)) { toast('ឯកសារប្រភេទនេះផ្ញើមិនបានទេ (ការពារវីរុស)'); return; }
@@ -416,11 +442,11 @@ $('btnLeave').onclick = async () => {
   localStorage.setItem('gc_autojoin', '0');
   await publish({ t: 'leave', id: myId, name: myName, ts: Date.now() });
   clearInterval(presenceTimer);
-  if (client) client.end(true);
+  for (const c of clients) { try { c.end(true); } catch {} }
   location.href = location.pathname;
 };
 window.addEventListener('beforeunload', () => {
-  if (client && client.connected) publish({ t: 'leave', id: myId, name: myName, ts: Date.now() });
+  if (anyConnected()) publish({ t: 'leave', id: myId, name: myName, ts: Date.now() });
 });
 
 /* ---------- start ---------- */
@@ -440,4 +466,4 @@ if (qRoom) {
 } else if (lastRoom && localStorage.getItem('gc_autojoin') === '1' && $('name').value.trim()) {
   enterRoom(lastRoom, false);   // reopening the app returns to the last group
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=4').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=5').catch(() => {});
