@@ -22,8 +22,10 @@
 
   <label class="lbl" for="name">ឈ្មោះរបស់អ្នក</label>
   <input id="name" type="text" maxlength="24" placeholder="ឧ. ណាង" autocomplete="name">
-  <p class="note" id="nameHint">⚠️ ដាក់ឈ្មោះរបស់អ្នកសិន ទើបបង្កើត ឬចូលក្រុមបាន</p>
+  <p class="note" id="nameHint">⚠️ ដាក់ឈ្មោះខ្លួនឯងសិន ទើបចូលក្រុមបាន — បង្កើតក្រុមថ្មី ត្រូវដាក់ឈ្មោះក្រុមផង</p>
 
+  <label class="lbl" for="groupName">ឈ្មោះក្រុម (ពេលបង្កើតក្រុមថ្មី)</label>
+  <input id="groupName" type="text" maxlength="40" placeholder="ឧ. ក្រុមគ្រួសារ" autocomplete="off">
   <button id="btnCreate" class="big primary">➕ បង្កើតក្រុមថ្មី</button>
 
   <div class="or">— ឬ —</div>
@@ -44,6 +46,7 @@
       <div id="roomTitle">ក្រុម</div>
       <div id="status">កំពុងភ្ជាប់…</div>
     </div>
+    <button id="btnMembers" class="iconbtn" title="សមាជិក">👥</button>
     <button id="btnShare" class="iconbtn" title="ចែករំលែក">↗</button>
   </header>
 
@@ -54,6 +57,18 @@
       <button id="btnCopyCode">ចម្លងកូដ</button>
       <button id="btnCopyLink">ចម្លង link</button>
     </div>
+    <div class="coderow"><span>👑 អ្នកជាម្ចាស់ក្រុម — រក្សាទុកលេខសម្ងាត់ម្ចាស់:</span>
+      <button id="btnCopyOwner">ចម្លងលេខម្ចាស់</button></div>
+  </div>
+
+  <div id="ownerPanel" hidden></div>
+
+  <div id="waiting" hidden>
+    <div class="logo">⏳</div>
+    <p><b>កំពុងរង់ចាំម្ចាស់ក្រុមទទួល…</b></p>
+    <p class="note">ម្ចាស់ក្រុមត្រូវចុច «ទទួល» សិន ទើបអ្នកអាន និងផ្ញើសារបាន។</p>
+    <button id="btnClaim" class="big">👑 ខ្ញុំជាម្ចាស់ក្រុមនេះ</button>
+    <button id="btnRestoreOwner" class="big">🔑 ដាក់លេខសម្ងាត់ម្ចាស់</button>
   </div>
 
   <main id="msgs"></main>
@@ -74,6 +89,6 @@
 <div id="toast" hidden></div>
 
 <script src="mqtt.min.js"></script>
-<script src="app.js?v=6"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>
