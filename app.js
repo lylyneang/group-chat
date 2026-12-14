@@ -18,6 +18,15 @@ const BROKERS = [
   'wss://test.mosquitto.org:8081/mqtt',
   'wss://broker.connectmq.com:8084/mqtt'
 ];
+/* HTTPS fallback transport: ntfy.sh pub/sub over plain HTTPS (POST +
+   Server-Sent Events). Some networks/cloud browsers block WSS entirely;
+   HTTPS on 443 works almost everywhere. Same encrypted payloads, merged
+   with MQTT and deduped by message id. ntfy limits a message to 4096
+   bytes, so long payloads are split into small envelope pieces. */
+const NTFY = 'https://ntfy.sh/';
+const NTFY_PIECE = 3000;              // chars per POST, safely under 4096 B
+let ntfyTopic = '', ntfyES = null, ntfyUp = false, lastNtfyPresence = 0;
+const ntfyParts = new Map();          // envelope id -> {parts, got, total, ts}
 const SESSION = Math.random().toString(36).slice(2, 8);  // unique per tab/app open
 const seenMsgs = new Set();   // dedupe copies arriving via several brokers
 function dedupeKey(m) {
@@ -167,6 +176,8 @@ function renderHistory() {
   loadHistory().forEach(m => addMsg(m, false));
 }
 async function publishHistory() {
+  // MQTT retained copy only: on ntfy the cached messages themselves are
+  // polled on join, so a big history blob would just burn the daily quota.
   if (!histReady || !clients.some(c => c.connected)) return;
   const msgs = loadHistory().slice(-50);
   if (!msgs.length) return;
@@ -246,10 +257,9 @@ function setStatus(text, ok) {
 }
 function updateOnline() {
   const now = Date.now();
-  for (const [id, p] of peers) if (now - p.ts > 14000) peers.delete(id);
+  for (const [id, p] of peers) if (now - p.ts > 100000) peers.delete(id);
   const n = peers.size + 1;
-  const up = clients.filter(c => c.connected).length;
-  if (!up) { setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false); return; }
+  if (!anyConnected()) { setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false); return; }
   setStatus('● អនឡាញ ' + n + ' នាក់ · កូដ ' + roomCode, true);
 }
 
@@ -260,10 +270,14 @@ async function sendFileChunks(m, blob) {
         r.onload = () => res(r.result); r.onerror = rej; r.readAsArrayBuffer(blob); }));
   const data = b64(buf);
   const CH = 60000, total = Math.ceil(data.length / CH);
+  // File chunks: MQTT when reachable (one publish each). On ntfy-only
+  // networks each 60 KB chunk splits into ~20 small HTTPS posts — slower
+  // and uses daily quota, but images/files still get through.
+  const mqttOnly = mqttUp();
   for (let i = 0; i < total; i++) {
     await publish({ t: 'fchunk', id: myId, mid: m.mid, idx: i, total, ts: Date.now(),
                     mime: m.mime, fname: m.fname, kind: m.kind, size: m.size,
-                    data: data.slice(i * CH, (i + 1) * CH) });
+                    data: data.slice(i * CH, (i + 1) * CH) }, { mqttOnly });
   }
 }
 async function onFileChunk(m) {
@@ -276,15 +290,90 @@ async function onFileChunk(m) {
   await blobPut(m.mid, new Blob([bytes], { type: m.mime || 'application/octet-stream' }));
   refreshAttach(m.mid);
 }
-async function publish(obj) {
-  const up = clients.filter(c => c.connected);
-  if (!up.length) return;
+async function publish(obj, opts = {}) {
   const payload = await encrypt(await signObj(obj));
-  for (const c of up) c.publish(topic, payload, { qos: 1 });
+  for (const c of clients) if (c.connected) c.publish(topic, payload, { qos: 1 });
+  if (!opts.mqttOnly) ntfyPublish(payload, obj.t);
 }
-function anyConnected() { return clients.some(c => c.connected); }
+function anyConnected() { return ntfyUp || clients.some(c => c.connected); }
+function mqttUp() { return clients.some(c => c.connected); }
+
+/* ---------- ntfy HTTPS transport ---------- */
+async function ntfyPublish(payload, type) {
+  if (!ntfyTopic) return;
+  // Presence every 5 s would burn ntfy's free daily quota: at most 1/40 s.
+  if (type === 'presence') {
+    if (Date.now() - lastNtfyPresence < 40000) return;
+    lastNtfyPresence = Date.now();
+  }
+  const pieces = [];
+  for (let i = 0; i < payload.length; i += NTFY_PIECE)
+    pieces.push(payload.slice(i, i + NTFY_PIECE));
+  const eid = myId.slice(0, 6) + Date.now().toString(36) +
+              Math.random().toString(36).slice(2, 8);
+  for (let i = 0; i < pieces.length; i++) {
+    const body = pieces.length === 1 ? 'GC1:' + pieces[0]
+      : 'GC1:' + eid + ':' + i + '/' + pieces.length + ':' + pieces[i];
+    try {
+      const r = await fetch(NTFY + ntfyTopic, { method: 'POST', body });
+      if (!r.ok) return;
+    } catch { return; }
+  }
+}
+function ntfyFeed(text, fromPoll) {
+  if (typeof text !== 'string' || !text.startsWith('GC1:')) return;
+  const rest = text.slice(4);
+  const m = rest.match(/^([A-Za-z0-9-]+):(\d+)\/(\d+):([\s\S]*)$/);
+  if (!m) { onPayload(rest, fromPoll); return; }        // single piece
+  const [, eid, idxS, totalS, piece] = m;
+  const idx = +idxS, total = +totalS;
+  if (total < 2 || total > 200 || idx >= total) return;
+  let cur = ntfyParts.get(eid);
+  if (!cur) { cur = { parts: new Array(total), got: 0, total, ts: Date.now() };
+              ntfyParts.set(eid, cur); }
+  if (!cur.parts[idx]) { cur.parts[idx] = piece; cur.got++; }
+  if (cur.got === cur.total) { ntfyParts.delete(eid); onPayload(cur.parts.join(''), fromPoll); }
+  if (ntfyParts.size > 60)                                // drop stale partials
+    for (const [k, v] of ntfyParts) if (Date.now() - v.ts > 300000) ntfyParts.delete(k);
+}
+async function ntfyPoll() {
+  try {
+    const r = await fetch(NTFY + ntfyTopic + '/json?poll=1&since=12h');
+    if (!r.ok) return;
+    for (const line of (await r.text()).split('\n')) {
+      if (!line.trim()) continue;
+      try { const e = JSON.parse(line);
+            if (e.event === 'message') ntfyFeed(e.message, true); } catch {}
+    }
+  } catch {}
+}
+function connectNtfy() {
+  try { ntfyES = new EventSource(NTFY + ntfyTopic + '/sse'); }
+  catch { return; }
+  ntfyES.onopen = () => {
+    const wasUp = ntfyUp; ntfyUp = true;
+    if (!joined) {
+      joined = true;
+      publish({ t: 'join', id: myId, name: myName, ts: Date.now() });
+      clearInterval(presenceTimer);
+      presenceTimer = setInterval(() => {
+        publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+        updateOnline();
+      }, 5000);
+    }
+    if (!wasUp) publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+    updateOnline();
+  };
+  ntfyES.onmessage = e => {
+    try { const ev = JSON.parse(e.data);
+          if (ev.event === 'message') ntfyFeed(ev.message, false); } catch {}
+  };
+  ntfyES.onerror = () => { ntfyUp = false; updateOnline(); };  // auto-reconnects
+}
 function connect() {
   setStatus('កំពុងភ្ជាប់…', false);
+  connectNtfy();          // HTTPS transport first: works where WSS is blocked
+  ntfyPoll();             // cached messages from the last 12 h = history
   clients = BROKERS.map((url, i) => {
     const c = mqtt.connect(url, {
       clientId: 'gc_' + myId + '_' + SESSION + '_' + i,
@@ -309,7 +398,7 @@ function connect() {
       }
       publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
     });
-    c.on('message', onMqttMessage);
+    c.on('message', (tp, payload) => onPayload(payload.toString(), false));
     const down = () => { if (!anyConnected()) setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false); else updateOnline(); };
     c.on('reconnect', down);
     c.on('close', down);
@@ -318,12 +407,13 @@ function connect() {
     return c;
   });
 }
-async function onMqttMessage(tp, payload) {
-    if (payload.length > 262144) return;               // oversized: drop
-    let m; try { m = await decrypt(payload.toString()); } catch { return; }
+async function onPayload(payload, fromPoll) {
+    if (typeof payload !== 'string' || payload.length > 262144) return;
+    let m; try { m = await decrypt(payload); } catch { return; }
     if (!(await verifyObj(m))) return;                 // forged/unsigned: drop
     if (!validMsg(m)) return;
-    const dk = dedupeKey(m);                            // same msg via several brokers
+    if (fromPoll && !['msg', 'hist', 'fchunk'].includes(m.t)) return;  // stale presence
+    const dk = dedupeKey(m);                            // same msg via several transports
     if (seenMsgs.has(dk)) return;
     seenMsgs.add(dk);
     if (seenMsgs.size > 4000) seenMsgs.clear();
@@ -356,6 +446,7 @@ async function enterRoom(code, created) {
   cryptoKey = await makeKey(roomCode);
   topic = 'neangchat/v1/' + (await sha256hex('neangchat-topic:' + roomCode)).slice(0, 32);
   histTopic = topic + '/hist';
+  ntfyTopic = 'neangchat-' + (await sha256hex('neangchat-ntfy:' + roomCode)).slice(0, 48);
   localStorage.setItem('gc_last_room', roomCode);
   localStorage.setItem('gc_autojoin', '1');
   history.replaceState(null, '', '?room=' + roomCode);
@@ -422,6 +513,17 @@ async function copyText(t, okMsg) {
 }
 
 /* ---------- events ---------- */
+/* Rule: own name first — create/join stay disabled until a name is typed.
+   A saved name (entered by the user before) counts; invite links and
+   auto-join never bypass an empty name field. */
+function refreshNameGate() {
+  const ok = $('name').value.trim().length > 0;
+  for (const id of ['btnCreate', 'btnJoin', 'btnLast']) {
+    const b = $(id); b.disabled = !ok; b.style.opacity = ok ? '' : '0.45';
+  }
+  const hint = $('nameHint'); if (hint) hint.hidden = ok;
+}
+$('name').addEventListener('input', refreshNameGate);
 $('btnCreate').onclick = () => enterRoom(newCode(), true);
 $('btnJoin').onclick = () => enterRoom($('code').value, false);
 $('code').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnJoin').click(); });
@@ -442,6 +544,7 @@ $('btnLeave').onclick = async () => {
   localStorage.setItem('gc_autojoin', '0');
   await publish({ t: 'leave', id: myId, name: myName, ts: Date.now() });
   clearInterval(presenceTimer);
+  if (ntfyES) { try { ntfyES.close(); } catch {} ntfyUp = false; }
   for (const c of clients) { try { c.end(true); } catch {} }
   location.href = location.pathname;
 };
@@ -451,6 +554,7 @@ window.addEventListener('beforeunload', () => {
 
 /* ---------- start ---------- */
 $('name').value = localStorage.getItem('gc_name') || '';
+refreshNameGate();
 const lastRoom = localStorage.getItem('gc_last_room') || '';
 if (lastRoom) {
   $('code').value = lastRoom;
@@ -466,4 +570,4 @@ if (qRoom) {
 } else if (lastRoom && localStorage.getItem('gc_autojoin') === '1' && $('name').value.trim()) {
   enterRoom(lastRoom, false);   // reopening the app returns to the last group
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=5').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=6').catch(() => {});
