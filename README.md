@@ -38,6 +38,11 @@ History is stored only on each phone (last 100 messages per room).
   public key and ignore messages from non-approved ids. Header shows
   group name + member count; member list marks the owner and online state.
 - Owner can rotate to a new room code (approved members move together).
+- Same name, several tabs/profiles = several ids: approving a request
+  approves every pending id with that name; a later same-name tab
+  re-requests flagged "again" and the owner banner shows
+  «ទទួលម្តងទៀត» (name match alone never unblocks — owner's tap does).
+  Stale member lists replayed by history poll are ignored by timestamp.
 - Honest limit: no server, so a determined attacker with the room code
   and a modified client can bypass client-side enforcement and still
   decrypt with the code. Rotating the code cuts off removed members.
