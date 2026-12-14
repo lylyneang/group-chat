@@ -61,3 +61,8 @@ color:#fff;font-size:17px;font-weight:700;flex:none}
 #btnSend:active{transform:scale(.96)}
 #toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);
 background:#000d;color:#fff;padding:11px 20px;border-radius:999px;font-size:15px;z-index:9}
+
+.chatimg{max-width:100%;max-height:320px;border-radius:12px;display:block;cursor:pointer}
+.filecard{color:inherit;font-weight:700;text-decoration:underline;word-break:break-all}
+.attach{min-width:140px}
+footer .iconbtn{flex:none}
