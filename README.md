@@ -2,8 +2,11 @@
 
 Small free group chat like Messenger/WhatsApp. No account, no server to pay for.
 Static site (GitHub Pages) + public MQTT brokers over secure WebSocket,
-merged with an ntfy.sh HTTPS transport (POST + Server-Sent Events) for
-networks/browsers that block WebSocket. Same encrypted payloads on both,
+merged with an ntfy HTTPS transport (POST + Server-Sent Events, several
+public ntfy servers in parallel, deduped) for networks/browsers that
+block WebSocket. Multi-server matters: ntfy.sh free quota is 250
+publishes/day per IP, and a shared/cloud IP can silently 429 every
+POST while GET/SSE still works. Same encrypted payloads on both,
 deduped by message id; long payloads split under ntfy's 4096-byte limit.
 Messages are AES-GCM encrypted with a key derived from the room code;
 the room code/link is the password — share only with people you trust.
