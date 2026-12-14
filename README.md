@@ -26,3 +26,15 @@ History is stored only on each phone (last 100 messages per room).
   see only ciphertext and hashed topic names, but availability and ntfy's
   free daily quota are not guaranteed. Presence over ntfy is throttled;
   file chunks prefer MQTT and fall back to many small HTTPS posts.
+
+## Owner control
+- Creating a group requires own name + group name. Creator device holds an
+  ECDSA owner key (backup code shown to owner, restore supported).
+- Joiners send a join request; only the owner can approve/reject/remove
+  and invite. Approved-member list is owner-signed; clients pin the owner
+  public key and ignore messages from non-approved ids. Header shows
+  group name + member count; member list marks the owner and online state.
+- Owner can rotate to a new room code (approved members move together).
+- Honest limit: no server, so a determined attacker with the room code
+  and a modified client can bypass client-side enforcement and still
+  decrypt with the code. Rotating the code cuts off removed members.
