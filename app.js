@@ -14,7 +14,8 @@ const BROKERS = [
 const enc = new TextEncoder(), dec = new TextDecoder();
 let myId = localStorage.getItem('gc_uid');
 if (!myId) { myId = Math.random().toString(36).slice(2, 10) + Date.now().toString(36); localStorage.setItem('gc_uid', myId); }
-let client = null, roomCode = '', myName = '', topic = '', cryptoKey = null;
+let client = null, roomCode = '', myName = '', topic = '', cryptoKey = null, hmacKey = null;
+const rateMap = new Map();  // sender id -> [timestamps]
 let peers = new Map();          // id -> {name, ts}
 let presenceTimer = null, brokerIdx = 0, joined = false;
 let histTopic = '', histReady = false, histTimer = null, histPublishTimer = null;
@@ -54,7 +55,20 @@ async function sha256hex(s) {
 }
 async function makeKey(code) {
   const raw = await crypto.subtle.digest('SHA-256', enc.encode('neangchat-key:' + code));
+  const hraw = await crypto.subtle.digest('SHA-256', enc.encode('neangchat-hmac:' + code));
+  hmacKey = await crypto.subtle.importKey('raw', hraw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
   return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+async function signObj(obj) {
+  const { sig, ...rest } = obj;
+  const mac = await crypto.subtle.sign('HMAC', hmacKey, enc.encode(JSON.stringify(rest)));
+  return { ...rest, sig: b64(mac) };
+}
+async function verifyObj(obj) {
+  if (!obj || typeof obj.sig !== 'string') return false;
+  const { sig, ...rest } = obj;
+  try { return await crypto.subtle.verify('HMAC', hmacKey, unb64(sig), enc.encode(JSON.stringify(rest))); }
+  catch { return false; }
 }
 async function encrypt(obj) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -68,11 +82,57 @@ async function decrypt(s) {
 }
 function newCode() {
   const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // no confusing 0/O/1/I/L
-  const r = crypto.getRandomValues(new Uint8Array(10));
+  const r = crypto.getRandomValues(new Uint8Array(16));
   return [...r].map(x => chars[x % chars.length]).join('');
 }
 function roomLink() {
   return location.origin + location.pathname + '?room=' + roomCode;
+}
+
+/* ---------- security: validation, anti-spam, file blocklist ---------- */
+const BLOCK_EXT = ['exe','apk','bat','cmd','sh','ps1','msi','dmg','jar','scr','com','vbs','js','mjs','html','htm','svg','php','dll','so','deb','rpm','ipa'];
+function safeFname(n) {
+  return String(n || 'file').replace(/[\u0000-\u001f\/\\]/g, '_').slice(0, 80) || 'file';
+}
+function fileBlocked(fname, mime) {
+  const ext = (String(fname || '').split('.').pop() || '').toLowerCase();
+  if (BLOCK_EXT.includes(ext)) return true;
+  if (/^(application\/(x-msdownload|x-sh|javascript)|text\/html|image\/svg)/i.test(mime || '')) return true;
+  return false;
+}
+function rateOk(id, limit, windowMs) {
+  const now = Date.now();
+  const arr = (rateMap.get(id) || []).filter(t => now - t < windowMs);
+  arr.push(now); rateMap.set(id, arr);
+  return arr.length <= limit;
+}
+function validMsg(m) {
+  if (!m || typeof m !== 'object') return false;
+  if (!['msg','join','leave','presence','hist','fchunk','filereq'].includes(m.t)) return false;
+  if (typeof m.id !== 'string' || m.id.length > 40) return false;
+  if (m.name !== undefined && (typeof m.name !== 'string' || m.name.length > 24)) return false;
+  if (typeof m.ts !== 'number' || Math.abs(Date.now() - m.ts) > 7 * 864e5) return false;
+  if (m.t === 'msg') {
+    if (m.kind) {
+      if (!['img','file'].includes(m.kind)) return false;
+      if (typeof m.size !== 'number' || m.size <= 0 || m.size > 2097152) return false;
+      if (fileBlocked(m.fname, m.mime)) return false;
+      if (typeof m.mid !== 'string' || m.mid.length > 80) return false;
+    } else if (typeof m.text !== 'string' || !m.text || m.text.length > 1000) return false;
+  }
+  if (m.t === 'fchunk') {
+    if (typeof m.mid !== 'string' || m.mid.length > 80) return false;
+    if (!Number.isInteger(m.idx) || !Number.isInteger(m.total) || m.total < 1 || m.total > 80 ||
+        m.idx < 0 || m.idx >= m.total) return false;
+    if (typeof m.data !== 'string' || m.data.length > 70000) return false;
+    if (fileBlocked(m.fname, m.mime)) return false;
+  }
+  if (m.t === 'hist' && (!Array.isArray(m.msgs) || m.msgs.length > 50 ||
+      !m.msgs.every(x => x && typeof x.ts === 'number' &&
+        ((typeof x.text === 'string' && x.text.length <= 1000) ||
+         (['img','file'].includes(x.kind) && x.size <= 2097152 && !fileBlocked(x.fname, x.mime)))))) return false;
+  if (m.t === 'filereq' && (typeof m.mid !== 'string' || m.mid.length > 80)) return false;
+  return true;
 }
 
 /* ---------- history (this phone + encrypted retained copy) ---------- */
@@ -91,14 +151,14 @@ function storeHistory(list) {
 }
 function saveHistory(m) { return storeHistory([...loadHistory(), m]); }
 function renderHistory() {
-  $('msgs').innerHTML = '';
+  $('msgs').replaceChildren();
   loadHistory().forEach(m => addMsg(m, false));
 }
 async function publishHistory() {
   if (!client || !client.connected || !histReady) return;
   const msgs = loadHistory().slice(-50);
   if (!msgs.length) return;
-  client.publish(histTopic, await encrypt({ t: 'hist', id: myId, msgs, ts: Date.now() }),
+  client.publish(histTopic, await encrypt(await signObj({ t: 'hist', id: myId, msgs, ts: Date.now() })),
                  { qos: 1, retain: true });
 }
 function queuePublishHistory() {
@@ -151,7 +211,7 @@ async function fillAttach(m, box) {
   if (!blob) { box.textContent = (m.kind === 'img' ? '🖼 ' : '📎 ') + (m.fname || 'ឯកសារ') +
                ' (' + fmtSize(m.size || 0) + ') — សុំពីសមាជិកអនឡាញ…'; return; }
   const url = URL.createObjectURL(blob);
-  box.innerHTML = '';
+  box.replaceChildren();
   if (m.kind === 'img') {
     const img = document.createElement('img'); img.src = url; img.className = 'chatimg';
     img.alt = m.fname || 'រូបភាព'; img.onclick = () => window.open(url, '_blank');
@@ -187,7 +247,7 @@ async function sendFileChunks(m, blob) {
   const data = b64(buf);
   const CH = 60000, total = Math.ceil(data.length / CH);
   for (let i = 0; i < total; i++) {
-    await publish({ t: 'fchunk', id: myId, mid: m.mid, idx: i, total,
+    await publish({ t: 'fchunk', id: myId, mid: m.mid, idx: i, total, ts: Date.now(),
                     mime: m.mime, fname: m.fname, kind: m.kind, size: m.size,
                     data: data.slice(i * CH, (i + 1) * CH) });
   }
@@ -204,7 +264,7 @@ async function onFileChunk(m) {
 }
 async function publish(obj) {
   if (!client || !client.connected) return;
-  client.publish(topic, await encrypt(obj), { qos: 1 });
+  client.publish(topic, await encrypt(await signObj(obj)), { qos: 1 });
 }
 function connect() {
   setStatus('កំពុងភ្ជាប់…', false);
@@ -229,7 +289,12 @@ function connect() {
     }, 5000);
   });
   client.on('message', async (tp, payload) => {
+    if (payload.length > 262144) return;               // oversized: drop
     let m; try { m = await decrypt(payload.toString()); } catch { return; }
+    if (!(await verifyObj(m))) return;                 // forged/unsigned: drop
+    if (!validMsg(m)) return;
+    if (m.id !== myId && m.t === 'msg' && !rateOk(m.id, 20, 10000)) return;      // anti-spam
+    if (m.id !== myId && m.t === 'fchunk' && !rateOk(m.id + ':f', 400, 60000)) return;
     if (m.id === myId && m.t !== 'hist') return;
     if (m.t === 'msg') { peers.set(m.id, { name: m.name, ts: Date.now() }); addMsg(m); updateOnline(); queuePublishHistory(); }
     else if (m.t === 'hist') { histReady = true; clearTimeout(histTimer); if (Array.isArray(m.msgs)) await mergeRemoteHistory(m.msgs); }
@@ -281,6 +346,7 @@ async function enterRoom(code, created) {
 
 async function send() {
   const text = $('input').value.trim(); if (!text) return;
+  if (!rateOk(myId + ':send', 15, 5000)) { toast('ផ្ញើលឿនពេក — រង់ចាំបន្តិច'); return; }
   $('input').value = '';
   const m = { t: 'msg', mid: myId + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
               id: myId, name: myName, text, ts: Date.now() };
@@ -307,7 +373,8 @@ async function sendAttachment(file) {
   if (!file) return;
   if (!client || !client.connected) { toast('មិនទាន់ភ្ជាប់ទេ — រង់ចាំបន្តិច'); return; }
   const isImg = file.type.startsWith('image/');
-  let blob = file, fname = file.name || (isImg ? 'photo.jpg' : 'file');
+  let blob = file, fname = safeFname(file.name || (isImg ? 'photo.jpg' : 'file'));
+  if (fileBlocked(fname, file.type)) { toast('ឯកសារប្រភេទនេះផ្ញើមិនបានទេ (ការពារវីរុស)'); return; }
   if (isImg) {
     blob = await compressImage(file);
     if (!blob) { toast('រូបធំពេក'); return; }
@@ -373,4 +440,4 @@ if (qRoom) {
 } else if (lastRoom && localStorage.getItem('gc_autojoin') === '1' && $('name').value.trim()) {
   enterRoom(lastRoom, false);   // reopening the app returns to the last group
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=3').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=4').catch(() => {});
