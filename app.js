@@ -23,9 +23,31 @@ const BROKERS = [
    HTTPS on 443 works almost everywhere. Same encrypted payloads, merged
    with MQTT and deduped by message id. ntfy limits a message to 4096
    bytes, so long payloads are split into small envelope pieces. */
-const NTFY = 'https://ntfy.sh/';
+/* Several public ntfy servers (official docs list) in parallel, deduped:
+   ntfy.sh free quota is only 250 publishes/day per IP, so a shared/cloud
+   IP can silently 429 every POST while GET/SSE still works — that is how
+   join requests vanished while the owner looked "online". Any one server
+   accepting the POST now carries the message. */
+const NTFY_SERVERS = [
+  'https://ntfy.sh/',
+  'https://ntfy.envs.net/',
+  'https://ntfy.adminforge.de/',
+  'https://ntfy.tedomum.fr/',
+  'https://ntfy.jae.fi/'
+];
 const NTFY_PIECE = 3000;              // chars per POST, safely under 4096 B
-let ntfyTopic = '', ntfyES = null, ntfyUp = false, lastNtfyPresence = 0;
+let ntfyTopic = '', ntfyESs = [], ntfyUp = false, lastNtfyPresence = 0;
+const ntfyOpen = new Set();           // servers with live SSE
+const ntfyDownUntil = new Map();      // server -> ts (429/error backoff)
+let ntfyPollTimer = null, lastJoinReqSent = 0;
+let diagReqReceived = 0, diagReqSentOk = 0, diagReqSentFail = 0;
+function renderDiag() {
+  const d = $('diag'); if (!d) return;
+  d.textContent = 'v9 · 📡 ' + ntfyOpen.size + '/' + NTFY_SERVERS.length +
+    ' · សំណើបានទទួល ' + diagReqReceived +
+    (diagReqSentOk || diagReqSentFail
+      ? ' · សំណើផ្ញើ ✓' + diagReqSentOk + ' ✗' + diagReqSentFail : '');
+}
 const ntfyParts = new Map();          // envelope id -> {parts, got, total, ts}
 const SESSION = Math.random().toString(36).slice(2, 8);  // unique per tab/app open
 const seenMsgs = new Set();   // dedupe copies arriving via several brokers
@@ -224,8 +246,13 @@ function setPending(on) {
   $('waiting').hidden = !on;
   $('input').disabled = on; $('btnSend').disabled = on; $('btnAttach').disabled = on;
   if (on) {
-    const ask = () => publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
-    ask(); clearInterval(joinReqTimer); joinReqTimer = setInterval(ask, 10000);
+    // 30 s, not 10 s: repeated requests burn ntfy's small daily quota.
+    const ask = () => {
+      if (Date.now() - lastJoinReqSent < 20000) return;
+      lastJoinReqSent = Date.now();
+      publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
+    };
+    ask(); clearInterval(joinReqTimer); joinReqTimer = setInterval(ask, 30000);
   } else clearInterval(joinReqTimer);
 }
 async function applyMembers(m) {
@@ -560,25 +587,48 @@ function mqttUp() { return clients.some(c => c.connected); }
 
 /* ---------- ntfy HTTPS transport ---------- */
 async function ntfyPublish(payload, type) {
-  if (!ntfyTopic) return;
-  // Presence every 5 s would burn ntfy's free daily quota: at most 1/40 s.
+  if (!ntfyTopic) return 0;
+  // Presence every 5 s would burn ntfy's free daily quota: at most 1/60 s,
+  // and only to ONE server. Important types go to every server so a single
+  // quota-exhausted/blocked server (silent 429) cannot lose them.
+  const now = Date.now();
+  let servers = NTFY_SERVERS.filter(sv => (ntfyDownUntil.get(sv) || 0) < now);
+  if (!servers.length) servers = [...NTFY_SERVERS];
   if (type === 'presence') {
-    if (Date.now() - lastNtfyPresence < 40000) return;
-    lastNtfyPresence = Date.now();
+    if (now - lastNtfyPresence < 60000) return 0;
+    lastNtfyPresence = now;
+    servers = [servers[Math.floor(now / 60000) % servers.length]];
   }
   const pieces = [];
   for (let i = 0; i < payload.length; i += NTFY_PIECE)
     pieces.push(payload.slice(i, i + NTFY_PIECE));
   const eid = myId.slice(0, 6) + Date.now().toString(36) +
               Math.random().toString(36).slice(2, 8);
-  for (let i = 0; i < pieces.length; i++) {
-    const body = pieces.length === 1 ? 'GC1:' + pieces[0]
-      : 'GC1:' + eid + ':' + i + '/' + pieces.length + ':' + pieces[i];
+  const bodies = pieces.map((pc, i) => pieces.length === 1 ? 'GC1:' + pc
+    : 'GC1:' + eid + ':' + i + '/' + pieces.length + ':' + pc);
+  const results = await Promise.all(servers.map(async sv => {
     try {
-      const r = await fetch(NTFY + ntfyTopic, { method: 'POST', body });
-      if (!r.ok) return;
-    } catch { return; }
+      for (const body of bodies) {
+        const r = await fetch(sv + ntfyTopic, { method: 'POST', body });
+        if (!r.ok) {
+          // 429 = daily quota for this IP on this server: back off, the
+          // other servers still carry the message.
+          ntfyDownUntil.set(sv, Date.now() + (r.status === 429 ? 1800000 : 120000));
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      ntfyDownUntil.set(sv, Date.now() + 120000);
+      return false;
+    }
+  }));
+  const ok = results.filter(Boolean).length;
+  if (type === 'joinreq') {
+    if (ok) diagReqSentOk++; else diagReqSentFail++;
+    renderDiag();
   }
+  return ok;
 }
 function ntfyFeed(text, fromPoll) {
   if (typeof text !== 'string' || !text.startsWith('GC1:')) return;
@@ -597,40 +647,58 @@ function ntfyFeed(text, fromPoll) {
     for (const [k, v] of ntfyParts) if (Date.now() - v.ts > 300000) ntfyParts.delete(k);
 }
 async function ntfyPoll() {
-  try {
-    const r = await fetch(NTFY + ntfyTopic + '/json?poll=1&since=12h');
-    if (!r.ok) return;
-    for (const line of (await r.text()).split('\n')) {
-      if (!line.trim()) continue;
-      try { const e = JSON.parse(line);
-            if (e.event === 'message') ntfyFeed(e.message, true); } catch {}
-    }
-  } catch {}
+  if (!ntfyTopic) return;
+  await Promise.all(NTFY_SERVERS.map(async sv => {
+    try {
+      const r = await fetch(sv + ntfyTopic + '/json?poll=1&since=12h');
+      if (!r.ok) return;
+      for (const line of (await r.text()).split('\n')) {
+        if (!line.trim()) continue;
+        try { const e = JSON.parse(line);
+              if (e.event === 'message') ntfyFeed(e.message, true); } catch {}
+      }
+    } catch {}
+  }));
 }
 function connectNtfy() {
-  try { ntfyES = new EventSource(NTFY + ntfyTopic + '/sse'); }
-  catch { return; }
-  ntfyES.onopen = () => {
-    const wasUp = ntfyUp; ntfyUp = true;
-    if (!joined) {
-      joined = true;
-      publish({ t: 'join', id: myId, name: myName, ts: Date.now() });
-      clearInterval(presenceTimer);
-      presenceTimer = setInterval(() => {
-        publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
-        updateOnline();
-      }, 5000);
-    }
-    if (!wasUp) publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
-    if (pendingApproval)
-      publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
-    updateOnline();
-  };
-  ntfyES.onmessage = e => {
-    try { const ev = JSON.parse(e.data);
-          if (ev.event === 'message') ntfyFeed(ev.message, false); } catch {}
-  };
-  ntfyES.onerror = () => { ntfyUp = false; updateOnline(); };  // auto-reconnects
+  ntfyESs = NTFY_SERVERS.map(sv => {
+    let es;
+    try { es = new EventSource(sv + ntfyTopic + '/sse'); }
+    catch { return null; }
+    es.onopen = () => {
+      const wasUp = ntfyUp;
+      ntfyOpen.add(sv); ntfyUp = true; renderDiag();
+      if (!joined) {
+        joined = true;
+        publish({ t: 'join', id: myId, name: myName, ts: Date.now() });
+        clearInterval(presenceTimer);
+        presenceTimer = setInterval(() => {
+          publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+          updateOnline();
+        }, 5000);
+      }
+      if (!wasUp) publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+      if (pendingApproval && Date.now() - lastJoinReqSent >= 20000) {
+        lastJoinReqSent = Date.now();
+        publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
+      }
+      updateOnline();
+    };
+    es.onmessage = e => {
+      try { const ev = JSON.parse(e.data);
+            if (ev.event === 'message') ntfyFeed(ev.message, false); } catch {}
+    };
+    es.onerror = () => {   // EventSource auto-reconnects
+      ntfyOpen.delete(sv); ntfyUp = ntfyOpen.size > 0;
+      renderDiag(); updateOnline();
+    };
+    return es;
+  }).filter(Boolean);
+  // Periodic poll catches anything SSE missed (owner reopening later,
+  // request published while owner was offline). GETs don't burn the
+  // publish quota.
+  clearInterval(ntfyPollTimer);
+  ntfyPollTimer = setInterval(ntfyPoll, 45000);
 }
 function connect() {
   setStatus('កំពុងភ្ជាប់…', false);
@@ -659,8 +727,10 @@ function connect() {
         }, 5000);
       }
       publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
-      if (pendingApproval)
+      if (pendingApproval && Date.now() - lastJoinReqSent >= 20000) {
+        lastJoinReqSent = Date.now();
         publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
+      }
     });
     c.on('message', (tp, payload) => onPayload(payload.toString(), false));
     const down = () => { if (!anyConnected()) setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false); else updateOnline(); };
@@ -690,6 +760,7 @@ async function onPayload(payload, fromPoll) {
     if (m.id === myId && m.t !== 'hist') return;
     if (m.t === 'members') { await applyMembers(m); return; }
     if (m.t === 'joinreq') {
+      diagReqReceived++; renderDiag();
       if (isOwner && approvedMembers.has(m.id)) { broadcastMembers(); return; }
       if (!approvedMembers.has(m.id) && !rejectedIds.has(m.id)) {
         const isNew = !joinRequests.has(m.id);
@@ -720,8 +791,24 @@ async function onPayload(payload, fromPoll) {
       }
       return;
     }
-    // Owner enforcement for presence/join/leave/filereq too.
-    if (memberListKnown && !approvedMembers.has(m.id)) return;
+    // Owner enforcement for presence/join/leave/filereq too — but a
+    // pending joiner's join/presence is itself proof they want in: if
+    // their joinreq was lost (quota/blocked transport), record the
+    // request from this instead of silently dropping it.
+    if (memberListKnown && !approvedMembers.has(m.id)) {
+      if ((m.t === 'join' || m.t === 'presence') && !rejectedIds.has(m.id)) {
+        peers.set(m.id, { name: m.name, ts: Date.now() });
+        const isNew = !joinRequests.has(m.id);
+        joinRequests.set(m.id, { name: m.name || '', ts: Date.now() });
+        persistRequests(); renderOwnerPanel(); updateOnline();
+        if (isOwner && isNew) {
+          diagReqReceived++; renderDiag();
+          toast('🔔 ' + (m.name || '') + ' សុំចូលក្រុម — ចុច «ទទួល» ខាងលើ');
+          if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+        }
+      }
+      return;
+    }
     if (m.t === 'msg') { peers.set(m.id, { name: m.name, ts: Date.now() }); addMsg(m); updateOnline(); queuePublishHistory(); }
     else if (m.t === 'hist') { histReady = true; clearTimeout(histTimer); if (Array.isArray(m.msgs)) await mergeRemoteHistory(m.msgs); }
     else if (m.t === 'fchunk') { if (m.id !== myId) await onFileChunk(m); }
@@ -749,7 +836,9 @@ async function enterRoom(code, created) {
   localStorage.setItem('gc_name', myName);
   // reset previous room transports (rotate / re-enter)
   clearInterval(presenceTimer); clearInterval(joinReqTimer);
-  if (ntfyES) { try { ntfyES.close(); } catch {} ntfyES = null; ntfyUp = false; }
+  clearInterval(ntfyPollTimer);
+  for (const es of ntfyESs) { try { es.close(); } catch {} }
+  ntfyESs = []; ntfyOpen.clear(); ntfyUp = false;
   for (const c of clients) { try { c.end(true); } catch {} }
   clients = []; joined = false; peers.clear(); histReady = false;
   joinRequests.clear(); rejectedIds.clear();
@@ -908,8 +997,9 @@ $('btnShare').onclick = async () => {
 $('btnLeave').onclick = async () => {
   localStorage.setItem('gc_autojoin', '0');
   await publish({ t: 'leave', id: myId, name: myName, ts: Date.now() });
-  clearInterval(presenceTimer);
-  if (ntfyES) { try { ntfyES.close(); } catch {} ntfyUp = false; }
+  clearInterval(presenceTimer); clearInterval(ntfyPollTimer);
+  for (const es of ntfyESs) { try { es.close(); } catch {} }
+  ntfyESs = []; ntfyOpen.clear(); ntfyUp = false;
   for (const c of clients) { try { c.end(true); } catch {} }
   location.href = location.pathname;
 };
@@ -935,4 +1025,4 @@ if (qRoom) {
 } else if (lastRoom && localStorage.getItem('gc_autojoin') === '1' && $('name').value.trim()) {
   enterRoom(lastRoom, false);   // reopening the app returns to the last group
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=8').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=9').catch(() => {});
