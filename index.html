@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="km">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<title>ជជែកជាក្រុម — Group Chat</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ===== អេក្រង់ចាប់ផ្តើម ===== -->
+<section id="home">
+  <div class="logo">💬</div>
+  <h1>ជជែកជាក្រុម</h1>
+  <p class="sub">Group Chat — តូច ស្រួល ឥតគិតថ្លៃ</p>
+
+  <label class="lbl" for="name">ឈ្មោះរបស់អ្នក</label>
+  <input id="name" type="text" maxlength="24" placeholder="ឧ. ណាង" autocomplete="name">
+
+  <button id="btnCreate" class="big primary">➕ បង្កើតក្រុមថ្មី</button>
+
+  <div class="or">— ឬ —</div>
+
+  <label class="lbl" for="code">លេខកូដក្រុម (ពីមិត្តរបស់អ្នក)</label>
+  <input id="code" type="text" maxlength="16" placeholder="ឧ. K7M2QX9P" autocapitalize="characters" autocomplete="off">
+  <button id="btnJoin" class="big">🚪 ចូលក្រុម</button>
+
+  <p class="note">មិនបាច់ចុះឈ្មោះគណនីទេ។ ដាក់ឈ្មោះ រួចបង្កើតក្រុម ឬចូលដោយកូដ។</p>
+</section>
+
+<!-- ===== អេក្រង់ជជែក ===== -->
+<section id="chat" hidden>
+  <header>
+    <button id="btnLeave" class="iconbtn" title="ចាកចេញ">←</button>
+    <div class="htitle">
+      <div id="roomTitle">ក្រុម</div>
+      <div id="status">កំពុងភ្ជាប់…</div>
+    </div>
+    <button id="btnShare" class="iconbtn" title="ចែករំលែក">↗</button>
+  </header>
+
+  <div id="invite" hidden>
+    <div>អញ្ជើញមិត្ត៖ ផ្ញើ <b>link</b> ឬ <b>កូដ</b> នេះទៅគេ</div>
+    <div class="coderow">
+      <span id="roomCode" class="code"></span>
+      <button id="btnCopyCode">ចម្លងកូដ</button>
+      <button id="btnCopyLink">ចម្លង link</button>
+    </div>
+  </div>
+
+  <main id="msgs"></main>
+
+  <div id="emojis">
+    <button>😀</button><button>😂</button><button>❤️</button><button>👍</button>
+    <button>🙏</button><button>🎉</button><button>😢</button><button>🔥</button>
+  </div>
+
+  <footer>
+    <input id="input" type="text" maxlength="1000" placeholder="សរសេរសារ…" autocomplete="off">
+    <button id="btnSend">ផ្ញើ ➤</button>
+  </footer>
+</section>
+
+<div id="toast" hidden></div>
+
+<script src="mqtt.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
