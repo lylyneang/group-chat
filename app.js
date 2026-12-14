@@ -43,7 +43,7 @@ let ntfyPollTimer = null, lastJoinReqSent = 0;
 let diagReqReceived = 0, diagReqSentOk = 0, diagReqSentFail = 0;
 function renderDiag() {
   const d = $('diag'); if (!d) return;
-  d.textContent = 'v9 · 📡 ' + ntfyOpen.size + '/' + NTFY_SERVERS.length +
+  d.textContent = 'v10 · 📡 ' + ntfyOpen.size + '/' + NTFY_SERVERS.length +
     ' · សំណើបានទទួល ' + diagReqReceived +
     (diagReqSentOk || diagReqSentFail
       ? ' · សំណើផ្ញើ ✓' + diagReqSentOk + ' ✗' + diagReqSentFail : '');
@@ -135,11 +135,26 @@ let approvedMembers = new Map();      // id -> name
 let memberListKnown = false, pendingApproval = false;
 let joinReqTimer = null;
 let groupName = '', ownerId = '';
-const joinRequests = new Map();       // id -> {name, ts} pending join requests
+/* Same person, several tabs/profiles = several ids with one name. If the
+   owner approved an older id, this tab stays pending forever unless it
+   re-requests flagged "again" and the owner taps once more. Name match
+   alone NEVER unblocks (impersonation): only the owner's tap does. */
+let nameApprovedMismatch = false;
+let lastMembersTs = 0;   // ignore stale member lists replayed by poll
+const joinRequests = new Map();       // id -> {name, ts, again} pending
+function normName(n) { return String(n || '').trim().toLowerCase(); }
+function nameApprovedElsewhere(name, exceptId) {
+  const nn = normName(name);
+  if (!nn) return false;
+  for (const [id, n] of approvedMembers)
+    if (id !== exceptId && id !== ownerId && normName(n) === nn) return true;
+  return false;
+}
 function persistRequests() {
   try {
     localStorage.setItem('gc_joinreq_' + roomCode,
-      JSON.stringify([...joinRequests].map(([id, r]) => ({ id, name: r.name, ts: r.ts }))));
+      JSON.stringify([...joinRequests].map(([id, r]) =>
+        ({ id, name: r.name, ts: r.ts, again: !!r.again }))));
     localStorage.setItem('gc_rejected_' + roomCode, JSON.stringify([...rejectedIds]));
   } catch {}
 }
@@ -151,7 +166,8 @@ function loadRequests() {
     for (const r of JSON.parse(localStorage.getItem('gc_joinreq_' + roomCode) || '[]'))
       if (r && typeof r.id === 'string' && !rejectedIds.has(r.id) &&
           Date.now() - (r.ts || 0) < 7 * 864e5)
-        joinRequests.set(r.id, { name: r.name || '', ts: r.ts || Date.now() });
+        joinRequests.set(r.id, { name: r.name || '', ts: r.ts || Date.now(),
+                                 again: !!r.again });
   } catch {}
 }
 const rejectedIds = new Set();
@@ -241,22 +257,42 @@ async function broadcastMembers() {
     ts: Date.now() });
   publish(m);
 }
+function sendJoinReq(force) {
+  if (!force && Date.now() - lastJoinReqSent < 20000) return;
+  lastJoinReqSent = Date.now();
+  publish({ t: 'joinreq', id: myId, name: myName,
+            again: nameApprovedMismatch ? 1 : 0, ts: Date.now() });
+}
+function setWaitingText() {
+  const t = $('waitingTitle'), n = $('waitingNote');
+  if (!t || !n) return;
+  if (nameApprovedMismatch) {
+    t.textContent = 'ម្ចាស់ក្រុមបានទទួលឈ្មោះនេះហើយ — កំពុងសុំម្តងទៀត…';
+    n.textContent = 'ម្ចាស់ក្រុមចុច «ទទួលម្តងទៀត» ម្តងទៀត ទើបអ្នកចូលបាន។';
+  } else {
+    t.textContent = 'កំពុងរង់ចាំម្ចាស់ក្រុមទទួល…';
+    n.textContent = 'ម្ចាស់ក្រុមត្រូវចុច «ទទួល» សិន ទើបអ្នកអាន និងផ្ញើសារបាន។';
+  }
+}
 function setPending(on) {
   pendingApproval = on;
   $('waiting').hidden = !on;
   $('input').disabled = on; $('btnSend').disabled = on; $('btnAttach').disabled = on;
   if (on) {
+    setWaitingText();
     // 30 s, not 10 s: repeated requests burn ntfy's small daily quota.
-    const ask = () => {
-      if (Date.now() - lastJoinReqSent < 20000) return;
-      lastJoinReqSent = Date.now();
-      publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
-    };
-    ask(); clearInterval(joinReqTimer); joinReqTimer = setInterval(ask, 30000);
+    sendJoinReq(false);
+    clearInterval(joinReqTimer);
+    joinReqTimer = setInterval(() => sendJoinReq(false), 30000);
   } else clearInterval(joinReqTimer);
 }
 async function applyMembers(m) {
   if (!(await ownerVerify(m))) return;
+  // Poll replays 12 h of member lists from 5 servers in parallel; a stale
+  // list arriving last must not re-block someone the owner just approved.
+  if (m.ts < lastMembersTs) return;
+  lastMembersTs = m.ts;
+  try { localStorage.setItem('gc_membersts_' + roomCode, String(m.ts)); } catch {}
   memberListKnown = true; ownerId = m.id;
   localStorage.setItem('gc_ownerid_' + roomCode, ownerId);
   if (typeof m.groupName === 'string' && m.groupName) {
@@ -267,20 +303,39 @@ async function applyMembers(m) {
   approvedMembers = new Map(m.members.map(x => [x.id, x.name || '']));
   cacheMembers();
   if (approvedMembers.has(myId)) {
+    nameApprovedMismatch = false;
     if (pendingApproval) {
       setPending(false); renderHistory(); ntfyPoll();
       toast('ម្ចាស់ក្រុមបានទទួលអ្នកហើយ 🎉');
       publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
     }
-  } else if (!isOwner) setPending(true);       // removed or not yet approved
+  } else if (!isOwner) {
+    // Owner approved this NAME under a different id (old tab/profile):
+    // stay pending (name alone never unblocks), but re-request at once
+    // flagged "again" so the owner sees «ទទួលម្តងទៀត» and taps once.
+    const mismatch = nameApprovedElsewhere(myName, myId);
+    const newly = mismatch && !nameApprovedMismatch;
+    nameApprovedMismatch = mismatch;
+    if (!pendingApproval) setPending(true); else setWaitingText();
+    if (newly) sendJoinReq(true);
+  }
   renderOwnerPanel(); updateOnline();
 }
 function renderOwnerPanel() {
   // Unmissable approve banner right under the header. It is NEVER
   // toggle-hidden: it shows whenever the owner has pending requests,
   // so tapping 👥 (member list) can no longer hide the accept buttons.
+  // Group same-name requests (one person, several tabs/ids) into ONE row:
+  // one tap approves every id with that name.
+  const groups = new Map();   // normName -> {name, ids, again}
+  for (const [id, r] of joinRequests) {
+    const k = normName(r.name) || id;
+    if (!groups.has(k)) groups.set(k, { name: r.name || '', ids: [], again: false });
+    const g = groups.get(k); g.ids.push(id);
+    if (r.again || nameApprovedElsewhere(r.name, id)) g.again = true;
+  }
   const banner = $('reqBanner'), badge = $('reqBadge');
-  const pending = isOwner ? joinRequests.size : 0;
+  const pending = isOwner ? groups.size : 0;
   badge.hidden = !pending; badge.textContent = pending;
   banner.replaceChildren();
   banner.hidden = !pending;
@@ -288,16 +343,18 @@ function renderOwnerPanel() {
     const t = document.createElement('div'); t.className = 'reqTitle';
     t.textContent = '🔔 សំណើចូលក្រុម (' + pending + ') — ចុច «ទទួល» ដើម្បីអនុញ្ញាត';
     banner.appendChild(t);
-    for (const [id, r] of joinRequests) {
+    for (const g of groups.values()) {
       const row = document.createElement('div'); row.className = 'row';
       const nm = document.createElement('span');
-      nm.textContent = '🙋 ' + (r.name || 'សមាជិកថ្មី');
+      nm.textContent = '🙋 ' + (g.name || 'សមាជិកថ្មី') +
+        (g.ids.length > 1 ? ' (' + g.ids.length + ')' : '') +
+        (g.again ? ' — ទទួលឈ្មោះនេះម្តងហើយ' : '');
       const ok = document.createElement('button'); ok.className = 'ok';
-      ok.textContent = '✅ ទទួល';
-      ok.onclick = () => approveMember(id);
+      ok.textContent = g.again ? '✅ ទទួលម្តងទៀត' : '✅ ទទួល';
+      ok.onclick = () => approveMember(g.ids[0]);
       const no = document.createElement('button'); no.className = 'no';
       no.textContent = 'បដិសេធ';
-      no.onclick = () => rejectMember(id);
+      no.onclick = () => rejectMember(g.ids[0]);
       row.append(nm, ok, no); banner.appendChild(row);
     }
   }
@@ -305,15 +362,17 @@ function renderOwnerPanel() {
   p.replaceChildren();
   if (isOwner) {
   const h = document.createElement('div');
-  h.textContent = '👑 ម្ចាស់ក្រុម — សំណើចូលក្រុម (' + joinRequests.size + ')';
+  h.textContent = '👑 ម្ចាស់ក្រុម — សំណើចូលក្រុម (' + groups.size + ')';
   p.appendChild(h);
-  for (const [id, r] of joinRequests) {
+  for (const g of groups.values()) {
     const row = document.createElement('div'); row.className = 'row';
-    const s = document.createElement('span'); s.textContent = '🙋 ' + r.name;
-    const ok = document.createElement('button'); ok.className = 'ok'; ok.textContent = 'ទទួល';
-    ok.onclick = () => approveMember(id);
+    const s = document.createElement('span');
+    s.textContent = '🙋 ' + g.name + (g.ids.length > 1 ? ' (' + g.ids.length + ')' : '');
+    const ok = document.createElement('button'); ok.className = 'ok';
+    ok.textContent = g.again ? 'ទទួលម្តងទៀត' : 'ទទួល';
+    ok.onclick = () => approveMember(g.ids[0]);
     const no = document.createElement('button'); no.className = 'no'; no.textContent = 'បដិសេធ';
-    no.onclick = () => rejectMember(id);
+    no.onclick = () => rejectMember(g.ids[0]);
     row.append(s, ok, no); p.appendChild(row);
   }
   }
@@ -345,19 +404,36 @@ function renderOwnerPanel() {
 }
 async function approveMember(id) {
   if (!isOwner) return;
-  approvedMembers.set(id, (joinRequests.get(id) || {}).name || '');
-  joinRequests.delete(id); rejectedIds.delete(id);
+  // Approve ALL pending ids with the same name (same person, several
+  // tabs/profiles) so no tab is left stuck on the waiting screen.
+  const name = (joinRequests.get(id) || {}).name || '';
+  const nn = normName(name);
+  let n = 0;
+  for (const [rid, r] of [...joinRequests]) {
+    if (rid === id || (nn && normName(r.name) === nn)) {
+      approvedMembers.set(rid, r.name || name);
+      joinRequests.delete(rid); rejectedIds.delete(rid); n++;
+    }
+  }
+  if (!n) { approvedMembers.set(id, name); rejectedIds.delete(id); }
   persistRequests();
   cacheMembers(); renderOwnerPanel(); await broadcastMembers();
-  toast('បានទទួលសមាជិក ✓');
+  toast('បានទទួលសមាជិក ✓' + (n > 1 ? ' (' + n + ')' : ''));
 }
 async function rejectMember(id) {
   if (!isOwner) return;
-  joinRequests.delete(id); rejectedIds.add(id);
+  const nn = normName((joinRequests.get(id) || {}).name);
+  const targets = [];
+  for (const [rid, r] of [...joinRequests])
+    if (rid === id || (nn && normName(r.name) === nn)) {
+      joinRequests.delete(rid); rejectedIds.add(rid); targets.push(rid);
+    }
+  if (!targets.length) { rejectedIds.add(id); targets.push(id); }
   persistRequests();
   renderOwnerPanel();
-  publish(await ownerSign({ t: 'reject', id: myId, ownerPub: ownerPubB64,
-                            target: id, ts: Date.now() }));
+  for (const target of targets)
+    publish(await ownerSign({ t: 'reject', id: myId, ownerPub: ownerPubB64,
+                              target, ts: Date.now() }));
 }
 async function removeMember(id) {
   if (!isOwner) return;
@@ -437,6 +513,8 @@ function validMsg(m) {
       !m.members.every(x => x && typeof x.id === 'string' && x.id.length <= 40 &&
         (x.name === undefined || (typeof x.name === 'string' && x.name.length <= 24))))) return false;
   if (m.t === 'reject' && (typeof m.target !== 'string' || m.target.length > 40)) return false;
+  if (m.t === 'joinreq' && m.again !== undefined &&
+      m.again !== 0 && m.again !== 1 && typeof m.again !== 'boolean') return false;
   if (m.t === 'rotate' && (typeof m.newCode !== 'string' ||
       !/^[A-Z0-9]{6,20}$/.test(m.newCode) || !Array.isArray(m.members))) return false;
   return true;
@@ -678,10 +756,7 @@ function connectNtfy() {
         }, 5000);
       }
       if (!wasUp) publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
-      if (pendingApproval && Date.now() - lastJoinReqSent >= 20000) {
-        lastJoinReqSent = Date.now();
-        publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
-      }
+      if (pendingApproval) sendJoinReq(false);
       updateOnline();
     };
     es.onmessage = e => {
@@ -727,10 +802,7 @@ function connect() {
         }, 5000);
       }
       publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
-      if (pendingApproval && Date.now() - lastJoinReqSent >= 20000) {
-        lastJoinReqSent = Date.now();
-        publish({ t: 'joinreq', id: myId, name: myName, ts: Date.now() });
-      }
+      if (pendingApproval) sendJoinReq(false);
     });
     c.on('message', (tp, payload) => onPayload(payload.toString(), false));
     const down = () => { if (!anyConnected()) setStatus('ដាច់ការភ្ជាប់ — កំពុងភ្ជាប់ឡើងវិញ…', false); else updateOnline(); };
@@ -751,6 +823,9 @@ async function onPayload(payload, fromPoll) {
     if (pendingApproval && ['msg', 'hist', 'fchunk'].includes(m.t)) return;
     if (memberListKnown && ['msg', 'hist', 'fchunk'].includes(m.t) &&
         !approvedMembers.has(m.id)) return;
+    // Member lists bypass dedupe: the 45 s poll re-checks approval, and
+    // applyMembers itself ignores stale lists by timestamp.
+    if (m.t === 'members' && m.id !== myId) { await applyMembers(m); return; }
     const dk = dedupeKey(m);                            // same msg via several transports
     if (seenMsgs.has(dk)) return;
     seenMsgs.add(dk);
@@ -764,7 +839,11 @@ async function onPayload(payload, fromPoll) {
       if (isOwner && approvedMembers.has(m.id)) { broadcastMembers(); return; }
       if (!approvedMembers.has(m.id) && !rejectedIds.has(m.id)) {
         const isNew = !joinRequests.has(m.id);
-        joinRequests.set(m.id, { name: m.name || '', ts: Date.now() });
+        // "again": joiner flagged it, or this name is already approved
+        // under another id (old tab) — owner banner: «ទទួលម្តងទៀត».
+        const again = !!m.again || nameApprovedElsewhere(m.name, m.id) ||
+                      !!(joinRequests.get(m.id) || {}).again;
+        joinRequests.set(m.id, { name: m.name || '', ts: Date.now(), again });
         persistRequests(); renderOwnerPanel();   // banner + badge update
         if (isOwner && isNew) {
           toast('🔔 ' + (m.name || '') + ' សុំចូលក្រុម — ចុច «ទទួល» ខាងលើ');
@@ -776,7 +855,7 @@ async function onPayload(payload, fromPoll) {
     if (m.t === 'reject') {
       if (m.target === myId && await ownerVerify(m)) {
         setPending(true);
-        const wp = $('waiting').querySelector('p'); if (wp) wp.textContent = 'ម្ចាស់ក្រុមបានបដិសេធ — អ្នកចូលក្រុមនេះមិនបានទេ';
+        const wp = $('waitingTitle'); if (wp) wp.textContent = 'ម្ចាស់ក្រុមបានបដិសេធ — អ្នកចូលក្រុមនេះមិនបានទេ';
         clearInterval(joinReqTimer);
       }
       return;
@@ -799,7 +878,9 @@ async function onPayload(payload, fromPoll) {
       if ((m.t === 'join' || m.t === 'presence') && !rejectedIds.has(m.id)) {
         peers.set(m.id, { name: m.name, ts: Date.now() });
         const isNew = !joinRequests.has(m.id);
-        joinRequests.set(m.id, { name: m.name || '', ts: Date.now() });
+        joinRequests.set(m.id, { name: m.name || '', ts: Date.now(),
+          again: nameApprovedElsewhere(m.name, m.id) ||
+                 !!(joinRequests.get(m.id) || {}).again });
         persistRequests(); renderOwnerPanel(); updateOnline();
         if (isOwner && isNew) {
           diagReqReceived++; renderDiag();
@@ -853,6 +934,8 @@ async function enterRoom(code, created) {
   history.replaceState(null, '', '?room=' + roomCode);
   // owner state
   approvedMembers = new Map(); memberListKnown = false;
+  nameApprovedMismatch = false;
+  lastMembersTs = Number(localStorage.getItem('gc_membersts_' + roomCode) || 0) || 0;
   pinnedOwnerPub = localStorage.getItem('gc_ownerpub_' + roomCode) || '';
   groupName = created ? $('groupName').value.trim().slice(0, 40)
                       : (localStorage.getItem('gc_groupname_' + roomCode) || '');
@@ -878,6 +961,8 @@ async function enterRoom(code, created) {
   renderHistory();
   addSystem(created ? 'ក្រុម «' + groupName + '» រួចរាល់ 🎉 អ្នកជាម្ចាស់ក្រុម អញ្ជើញមិត្តដោយ link ឬកូដខាងលើ'
                     : 'បានចូលក្រុម ' + (groupName || roomCode));
+  if (!isOwner && !approvedMembers.has(myId))
+    nameApprovedMismatch = nameApprovedElsewhere(myName, myId);
   connect();
   if (isOwner) { setPending(false); broadcastMembers(); }
   else if (approvedMembers.has(myId)) setPending(false);
@@ -1025,4 +1110,4 @@ if (qRoom) {
 } else if (lastRoom && localStorage.getItem('gc_autojoin') === '1' && $('name').value.trim()) {
   enterRoom(lastRoom, false);   // reopening the app returns to the last group
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=9').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=10').catch(() => {});
