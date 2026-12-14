@@ -42,7 +42,15 @@ History is stored only on each phone (last 100 messages per room).
   approves every pending id with that name; a later same-name tab
   re-requests flagged "again" and the owner banner shows
   «ទទួលម្តងទៀត» (name match alone never unblocks — owner's tap does).
-  Stale member lists replayed by history poll are ignored by timestamp.
+  Stale member lists replayed by history poll are ignored by timestamp,
+  except a signed list containing the joiner's own id always clears
+  their pending state (the timestamp guard alone once trapped an
+  approved joiner). The owner rebroadcasts the signed list every 30 s
+  while requests are pending and for 10 min after approving, plus
+  immediately when a pending joiner's request/presence arrives; the
+  diag line shows approval broadcasts sent (ទទួលផ្ញើ ✓/✗) on the owner
+  and member lists received / own-id-in-list (បញ្ជីសមាជិក, ខ្ញុំក្នុងបញ្ជី
+  ✓/✗) on the joiner. Pending joiners poll every 15 s.
 - Honest limit: no server, so a determined attacker with the room code
   and a modified client can bypass client-side enforcement and still
   decrypt with the code. Rotating the code cuts off removed members.
