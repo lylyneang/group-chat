@@ -41,12 +41,19 @@ const ntfyOpen = new Set();           // servers with live SSE
 const ntfyDownUntil = new Map();      // server -> ts (429/error backoff)
 let ntfyPollTimer = null, lastJoinReqSent = 0;
 let diagReqReceived = 0, diagReqSentOk = 0, diagReqSentFail = 0;
+let diagMembersReceived = 0, diagSelfInList = false;
+let diagApprovalSentOk = 0, diagApprovalSentFail = 0;
 function renderDiag() {
   const d = $('diag'); if (!d) return;
-  d.textContent = 'v10 · 📡 ' + ntfyOpen.size + '/' + NTFY_SERVERS.length +
+  d.textContent = 'v11 · 📡 ' + ntfyOpen.size + '/' + NTFY_SERVERS.length +
     ' · សំណើបានទទួល ' + diagReqReceived +
     (diagReqSentOk || diagReqSentFail
-      ? ' · សំណើផ្ញើ ✓' + diagReqSentOk + ' ✗' + diagReqSentFail : '');
+      ? ' · សំណើផ្ញើ ✓' + diagReqSentOk + ' ✗' + diagReqSentFail : '') +
+    (diagMembersReceived
+      ? ' · បញ្ជីសមាជិក ' + diagMembersReceived +
+        ' · ខ្ញុំក្នុងបញ្ជី ' + (diagSelfInList ? '✓' : '✗') : '') +
+    (diagApprovalSentOk || diagApprovalSentFail
+      ? ' · ទទួលផ្ញើ ✓' + diagApprovalSentOk + ' ✗' + diagApprovalSentFail : '');
 }
 const ntfyParts = new Map();          // envelope id -> {parts, got, total, ts}
 const SESSION = Math.random().toString(36).slice(2, 8);  // unique per tab/app open
@@ -249,13 +256,36 @@ function loadCachedMembers() {
       if (x && typeof x.id === 'string') approvedMembers.set(x.id, x.name || '');
   } catch {}
 }
+/* Approval delivery must be bulletproof: the owner REBROADCASTS the
+   signed member list every 30 s while requests are pending and for
+   10 min after an approval (the joiner may have missed every copy —
+   quota, blocked transport, app closed), and immediately whenever a
+   pending joiner's request/presence arrives. Each broadcast goes to
+   all 5 ntfy servers + MQTT; diag counts how many broadcasts got out
+   (✓ = at least one transport accepted, ✗ = none did). */
+let membersTimer = null, rebroadcastUntil = 0, lastMembersBroadcast = 0;
 async function broadcastMembers() {
   if (!isOwner || !ownerPriv) return;
+  lastMembersBroadcast = Date.now();
   const m = await ownerSign({ t: 'members', id: myId, ownerPub: ownerPubB64,
     groupName,
     members: [...approvedMembers].map(([id, name]) => ({ id, name })),
     ts: Date.now() });
-  publish(m);
+  const r = await publish(m, { awaitNtfy: true });
+  if (r.ntfyOk > 0 || r.mqttOk > 0) diagApprovalSentOk++;
+  else diagApprovalSentFail++;
+  renderDiag();
+}
+function broadcastMembersThrottled() {
+  if (!isOwner || Date.now() - lastMembersBroadcast < 10000) return;
+  broadcastMembers();
+}
+function startMembersRebroadcast() {
+  clearInterval(membersTimer);
+  membersTimer = setInterval(() => {
+    if (isOwner && (joinRequests.size > 0 || Date.now() < rebroadcastUntil))
+      broadcastMembers();
+  }, 30000);
 }
 function sendJoinReq(force) {
   if (!force && Date.now() - lastJoinReqSent < 20000) return;
@@ -285,12 +315,46 @@ function setPending(on) {
     clearInterval(joinReqTimer);
     joinReqTimer = setInterval(() => sendJoinReq(false), 30000);
   } else clearInterval(joinReqTimer);
+  if (ntfyTopic) startPollTimer();   // poll faster while waiting for approval
 }
+const seenMemberLists = new Set();   // poll replays the same lists forever
 async function applyMembers(m) {
+  const selfEntry = Array.isArray(m.members)
+    ? m.members.find(x => x && x.id === myId) : null;
+  // Skip exact replays (same ts + same member ids) — except a list
+  // containing my id while I am still pending: that one always runs.
+  const key = m.ts + '|' + (Array.isArray(m.members)
+    ? m.members.map(x => x && x.id).join(',') : '');
+  if (seenMemberLists.has(key) && !(selfEntry && pendingApproval)) return;
+  seenMemberLists.add(key);
+  if (seenMemberLists.size > 500)
+    seenMemberLists.delete(seenMemberLists.values().next().value);
   if (!(await ownerVerify(m))) return;
+  diagMembersReceived++;
+  if (selfEntry) diagSelfInList = true;
+  renderDiag();
   // Poll replays 12 h of member lists from 5 servers in parallel; a stale
   // list arriving last must not re-block someone the owner just approved.
-  if (m.ts < lastMembersTs) return;
+  // BUT the timestamp guard itself trapped a real joiner: if the stored
+  // ts is ahead of the owner's list ts (clock skew / replay order), every
+  // fresh list looked "stale" and approval never landed. A signed list
+  // that contains MY id always clears my pending state, however old —
+  // other members still enforce their own newest list, so a removed
+  // member gains nothing but a locally-unblocked screen.
+  if (m.ts < lastMembersTs) {
+    if (selfEntry && pendingApproval && !isOwner) {
+      memberListKnown = true; ownerId = m.id;
+      localStorage.setItem('gc_ownerid_' + roomCode, ownerId);
+      approvedMembers.set(myId, selfEntry.name || myName);
+      cacheMembers();
+      nameApprovedMismatch = false;
+      setPending(false); renderHistory(); ntfyPoll();
+      toast('ម្ចាស់ក្រុមបានទទួលអ្នកហើយ 🎉');
+      publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
+      renderOwnerPanel(); updateOnline();
+    }
+    return;
+  }
   lastMembersTs = m.ts;
   try { localStorage.setItem('gc_membersts_' + roomCode, String(m.ts)); } catch {}
   memberListKnown = true; ownerId = m.id;
@@ -417,7 +481,14 @@ async function approveMember(id) {
   }
   if (!n) { approvedMembers.set(id, name); rejectedIds.delete(id); }
   persistRequests();
-  cacheMembers(); renderOwnerPanel(); await broadcastMembers();
+  cacheMembers(); renderOwnerPanel();
+  // Keep rebroadcasting the approval for 10 min (30 s timer) plus two
+  // quick retries — one lost publish must not strand the joiner.
+  rebroadcastUntil = Date.now() + 600000;
+  const room = roomCode;
+  await broadcastMembers();
+  setTimeout(() => { if (isOwner && roomCode === room) broadcastMembers(); }, 4000);
+  setTimeout(() => { if (isOwner && roomCode === room) broadcastMembers(); }, 12000);
   toast('បានទទួលសមាជិក ✓' + (n > 1 ? ' (' + n + ')' : ''));
 }
 async function rejectMember(id) {
@@ -438,7 +509,9 @@ async function rejectMember(id) {
 async function removeMember(id) {
   if (!isOwner) return;
   approvedMembers.delete(id); peers.delete(id);
-  cacheMembers(); renderOwnerPanel(); await broadcastMembers();
+  cacheMembers(); renderOwnerPanel();
+  rebroadcastUntil = Date.now() + 300000;
+  await broadcastMembers();
   toast('បានដកសមាជិកចេញ — ប្តូរកូដក្រុមដើម្បីកាត់សោចាស់');
 }
 async function rotateRoom() {
@@ -657,8 +730,14 @@ async function onFileChunk(m) {
 }
 async function publish(obj, opts = {}) {
   const payload = await encrypt(await signObj(obj));
-  for (const c of clients) if (c.connected) c.publish(topic, payload, { qos: 1 });
-  if (!opts.mqttOnly) ntfyPublish(payload, obj.t);
+  let mqttOk = 0;
+  for (const c of clients) if (c.connected) { c.publish(topic, payload, { qos: 1 }); mqttOk++; }
+  let ntfyOk = 0;
+  if (!opts.mqttOnly) {
+    const p = ntfyPublish(payload, obj.t);
+    if (opts.awaitNtfy) ntfyOk = await p;   // approval diag needs the result
+  }
+  return { mqttOk, ntfyOk };
 }
 function anyConnected() { return ntfyUp || clients.some(c => c.connected); }
 function mqttUp() { return clients.some(c => c.connected); }
@@ -687,7 +766,14 @@ async function ntfyPublish(payload, type) {
   const results = await Promise.all(servers.map(async sv => {
     try {
       for (const body of bodies) {
-        const r = await fetch(sv + ntfyTopic, { method: 'POST', body });
+        // 8 s timeout: a hung server must not stall approval delivery/diag.
+        const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const to = ctl ? setTimeout(() => ctl.abort(), 8000) : null;
+        let r;
+        try {
+          r = await fetch(sv + ntfyTopic,
+            { method: 'POST', body, signal: ctl ? ctl.signal : undefined });
+        } finally { if (to) clearTimeout(to); }
         if (!r.ok) {
           // 429 = daily quota for this IP on this server: back off, the
           // other servers still carry the message.
@@ -769,11 +855,14 @@ function connectNtfy() {
     };
     return es;
   }).filter(Boolean);
-  // Periodic poll catches anything SSE missed (owner reopening later,
-  // request published while owner was offline). GETs don't burn the
-  // publish quota.
+  startPollTimer();
+}
+/* Periodic poll catches anything SSE missed (owner reopening later,
+   approval published while joiner was offline). GETs don't burn the
+   publish quota, so a pending joiner polls every 15 s. */
+function startPollTimer() {
   clearInterval(ntfyPollTimer);
-  ntfyPollTimer = setInterval(ntfyPoll, 45000);
+  ntfyPollTimer = setInterval(ntfyPoll, pendingApproval ? 15000 : 45000);
 }
 function connect() {
   setStatus('កំពុងភ្ជាប់…', false);
@@ -850,6 +939,10 @@ async function onPayload(payload, fromPoll) {
           if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
         }
       }
+      // A pending joiner is (re-)asking: send the current signed list
+      // right away — if their name/id is already approved, this copy
+      // is the one that unblocks them.
+      if (isOwner) broadcastMembersThrottled();
       return;
     }
     if (m.t === 'reject') {
@@ -887,6 +980,9 @@ async function onPayload(payload, fromPoll) {
           toast('🔔 ' + (m.name || '') + ' សុំចូលក្រុម — ចុច «ទទួល» ខាងលើ');
           if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
         }
+        // Pending joiner is present but maybe never got the approval
+        // list (name already approved under another id): rebroadcast.
+        if (isOwner) broadcastMembersThrottled();
       }
       return;
     }
@@ -917,7 +1013,11 @@ async function enterRoom(code, created) {
   localStorage.setItem('gc_name', myName);
   // reset previous room transports (rotate / re-enter)
   clearInterval(presenceTimer); clearInterval(joinReqTimer);
-  clearInterval(ntfyPollTimer);
+  clearInterval(ntfyPollTimer); clearInterval(membersTimer);
+  rebroadcastUntil = 0;
+  diagReqReceived = 0; diagReqSentOk = 0; diagReqSentFail = 0;
+  diagMembersReceived = 0; diagSelfInList = false;
+  diagApprovalSentOk = 0; diagApprovalSentFail = 0;
   for (const es of ntfyESs) { try { es.close(); } catch {} }
   ntfyESs = []; ntfyOpen.clear(); ntfyUp = false;
   for (const c of clients) { try { c.end(true); } catch {} }
@@ -934,8 +1034,11 @@ async function enterRoom(code, created) {
   history.replaceState(null, '', '?room=' + roomCode);
   // owner state
   approvedMembers = new Map(); memberListKnown = false;
-  nameApprovedMismatch = false;
+  nameApprovedMismatch = false; seenMemberLists.clear();
   lastMembersTs = Number(localStorage.getItem('gc_membersts_' + roomCode) || 0) || 0;
+  // A stored ts in the future (owner clock ahead when it was saved)
+  // would make every real list look stale: cap it at now.
+  if (lastMembersTs > Date.now()) lastMembersTs = Date.now();
   pinnedOwnerPub = localStorage.getItem('gc_ownerpub_' + roomCode) || '';
   groupName = created ? $('groupName').value.trim().slice(0, 40)
                       : (localStorage.getItem('gc_groupname_' + roomCode) || '');
@@ -963,6 +1066,8 @@ async function enterRoom(code, created) {
                     : 'បានចូលក្រុម ' + (groupName || roomCode));
   if (!isOwner && !approvedMembers.has(myId))
     nameApprovedMismatch = nameApprovedElsewhere(myName, myId);
+  diagSelfInList = approvedMembers.has(myId);
+  startMembersRebroadcast();   // owner: 30 s approval rebroadcast
   connect();
   if (isOwner) { setPending(false); broadcastMembers(); }
   else if (approvedMembers.has(myId)) setPending(false);
@@ -1083,6 +1188,7 @@ $('btnLeave').onclick = async () => {
   localStorage.setItem('gc_autojoin', '0');
   await publish({ t: 'leave', id: myId, name: myName, ts: Date.now() });
   clearInterval(presenceTimer); clearInterval(ntfyPollTimer);
+  clearInterval(membersTimer);
   for (const es of ntfyESs) { try { es.close(); } catch {} }
   ntfyESs = []; ntfyOpen.clear(); ntfyUp = false;
   for (const c of clients) { try { c.end(true); } catch {} }
@@ -1110,4 +1216,4 @@ if (qRoom) {
 } else if (lastRoom && localStorage.getItem('gc_autojoin') === '1' && $('name').value.trim()) {
   enterRoom(lastRoom, false);   // reopening the app returns to the last group
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=10').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=11').catch(() => {});
