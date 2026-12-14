@@ -12,16 +12,41 @@ const BROKERS = [
   'wss://test.mosquitto.org:8081/mqtt'
 ];
 const enc = new TextEncoder(), dec = new TextDecoder();
-const myId = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+let myId = localStorage.getItem('gc_uid');
+if (!myId) { myId = Math.random().toString(36).slice(2, 10) + Date.now().toString(36); localStorage.setItem('gc_uid', myId); }
 let client = null, roomCode = '', myName = '', topic = '', cryptoKey = null;
 let peers = new Map();          // id -> {name, ts}
 let presenceTimer = null, brokerIdx = 0, joined = false;
+let histTopic = '', histReady = false, histTimer = null, histPublishTimer = null;
+const incomingFiles = new Map();   // mid -> {parts:[], total, meta}
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('gc-files', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('blobs');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function blobPut(mid, blob) {
+  try { const db = await idb();
+    await new Promise((res, rej) => { const tx = db.transaction('blobs', 'readwrite');
+      tx.objectStore('blobs').put(blob, mid); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  } catch {}
+}
+async function blobGet(mid) {
+  try { const db = await idb();
+    return await new Promise((res, rej) => { const rq = db.transaction('blobs').objectStore('blobs').get(mid);
+      rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); });
+  } catch { return null; }
+}
+function fmtSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n/1024) + ' KB' : (n/1048576).toFixed(1) + ' MB'; }
 
 function toast(t) {
   const el = $('toast'); el.textContent = t; el.hidden = false;
   clearTimeout(toast._t); toast._t = setTimeout(() => el.hidden = true, 2200);
 }
-function b64(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))); }
+function b64(buf) { const u = new Uint8Array(buf); let out = '';
+  for (let i = 0; i < u.length; i += 0x8000) out += String.fromCharCode(...u.subarray(i, i + 0x8000));
+  return btoa(out); }
 function unb64(s) { return Uint8Array.from(atob(s), c => c.charCodeAt(0)); }
 async function sha256hex(s) {
   const h = await crypto.subtle.digest('SHA-256', enc.encode(s));
@@ -50,14 +75,44 @@ function roomLink() {
   return location.origin + location.pathname + '?room=' + roomCode;
 }
 
-/* ---------- history (this phone only) ---------- */
+/* ---------- history (this phone + encrypted retained copy) ---------- */
 function histKey() { return 'gc_hist_' + roomCode; }
+function msgKey(m) { return m.mid || (m.id + '|' + m.ts + '|' + m.text); }
 function loadHistory() {
-  try { return JSON.parse(localStorage.getItem(histKey()) || '[]'); } catch { return []; }
+  try { const h = JSON.parse(localStorage.getItem(histKey()) || '[]'); return Array.isArray(h) ? h : []; }
+  catch { return []; }
 }
-function saveHistory(m) {
-  const h = loadHistory(); h.push(m);
-  localStorage.setItem(histKey(), JSON.stringify(h.slice(-100)));
+function storeHistory(list) {
+  const byKey = new Map();
+  for (const m of list) if (m && (m.text || m.kind)) byKey.set(msgKey(m), m);
+  const merged = [...byKey.values()].sort((a, b) => a.ts - b.ts).slice(-100);
+  try { localStorage.setItem(histKey(), JSON.stringify(merged)); } catch {}
+  return merged;
+}
+function saveHistory(m) { return storeHistory([...loadHistory(), m]); }
+function renderHistory() {
+  $('msgs').innerHTML = '';
+  loadHistory().forEach(m => addMsg(m, false));
+}
+async function publishHistory() {
+  if (!client || !client.connected || !histReady) return;
+  const msgs = loadHistory().slice(-50);
+  if (!msgs.length) return;
+  client.publish(histTopic, await encrypt({ t: 'hist', id: myId, msgs, ts: Date.now() }),
+                 { qos: 1, retain: true });
+}
+function queuePublishHistory() {
+  clearTimeout(histPublishTimer);
+  histPublishTimer = setTimeout(publishHistory, 400);
+}
+async function mergeRemoteHistory(remote) {
+  const before = loadHistory();
+  const merged = storeHistory([...before, ...remote]);
+  renderHistory();
+  const remoteKeys = new Set(remote.map(msgKey));
+  if (merged.some(m => !remoteKeys.has(msgKey(m)))) queuePublishHistory();
+  for (const m of merged) if (m.kind && m.mid && !(await blobGet(m.mid)))
+    publish({ t: 'filereq', id: myId, mid: m.mid, ts: Date.now() });
 }
 
 /* ---------- UI ---------- */
@@ -72,15 +127,46 @@ function addSystem(text) {
 function addMsg(m, save = true) {
   const d = document.createElement('div');
   d.className = 'msg ' + (m.id === myId ? 'me' : 'them');
+  if (m.mid) d.id = 'msg-' + m.mid;
   if (m.id !== myId) {
     const w = document.createElement('span'); w.className = 'who'; w.textContent = m.name;
     d.appendChild(w);
   }
-  d.appendChild(document.createTextNode(m.text));
+  if (m.kind === 'img' || m.kind === 'file') {
+    const box = document.createElement('div'); box.className = 'attach';
+    box.textContent = (m.kind === 'img' ? '🖼 ' : '📎 ') + (m.name2 || m.fname || 'ឯកសារ') +
+                      ' (' + fmtSize(m.size || 0) + ') កំពុងផ្ទុក…';
+    d.appendChild(box);
+    fillAttach(m, box);
+  } else {
+    d.appendChild(document.createTextNode(m.text));
+  }
   const t = document.createElement('span'); t.className = 'time'; t.textContent = fmtTime(m.ts);
   d.appendChild(t);
   $('msgs').appendChild(d); scrollDown();
   if (save) saveHistory(m);
+}
+async function fillAttach(m, box) {
+  const blob = await blobGet(m.mid);
+  if (!blob) { box.textContent = (m.kind === 'img' ? '🖼 ' : '📎 ') + (m.fname || 'ឯកសារ') +
+               ' (' + fmtSize(m.size || 0) + ') — សុំពីសមាជិកអនឡាញ…'; return; }
+  const url = URL.createObjectURL(blob);
+  box.innerHTML = '';
+  if (m.kind === 'img') {
+    const img = document.createElement('img'); img.src = url; img.className = 'chatimg';
+    img.alt = m.fname || 'រូបភាព'; img.onclick = () => window.open(url, '_blank');
+    box.appendChild(img);
+  } else {
+    const a = document.createElement('a'); a.href = url; a.download = m.fname || 'file';
+    a.className = 'filecard'; a.textContent = '📎 ' + (m.fname || 'ឯកសារ') + ' (' + fmtSize(m.size || blob.size) + ') ⬇ ទាញយក';
+    box.appendChild(a);
+  }
+  scrollDown();
+}
+function refreshAttach(mid) {
+  const el = document.getElementById('msg-' + mid);
+  const m = loadHistory().find(x => x.mid === mid);
+  if (el && m) { const box = el.querySelector('.attach'); if (box) fillAttach(m, box); }
 }
 function scrollDown() { const m = $('msgs'); m.scrollTop = m.scrollHeight; }
 function setStatus(text, ok) {
@@ -94,6 +180,28 @@ function updateOnline() {
 }
 
 /* ---------- MQTT ---------- */
+async function sendFileChunks(m, blob) {
+  const buf = new Uint8Array(blob.arrayBuffer ? await blob.arrayBuffer()
+    : await new Promise((res, rej) => { const r = new FileReader();
+        r.onload = () => res(r.result); r.onerror = rej; r.readAsArrayBuffer(blob); }));
+  const data = b64(buf);
+  const CH = 60000, total = Math.ceil(data.length / CH);
+  for (let i = 0; i < total; i++) {
+    await publish({ t: 'fchunk', id: myId, mid: m.mid, idx: i, total,
+                    mime: m.mime, fname: m.fname, kind: m.kind, size: m.size,
+                    data: data.slice(i * CH, (i + 1) * CH) });
+  }
+}
+async function onFileChunk(m) {
+  let cur = incomingFiles.get(m.mid);
+  if (!cur) { cur = { parts: new Array(m.total), got: 0, total: m.total }; incomingFiles.set(m.mid, cur); }
+  if (!cur.parts[m.idx]) { cur.parts[m.idx] = m.data; cur.got++; }
+  if (cur.got < cur.total) return;
+  incomingFiles.delete(m.mid);
+  const bytes = unb64(cur.parts.join(''));
+  await blobPut(m.mid, new Blob([bytes], { type: m.mime || 'application/octet-stream' }));
+  refreshAttach(m.mid);
+}
 async function publish(obj) {
   if (!client || !client.connected) return;
   client.publish(topic, await encrypt(obj), { qos: 1 });
@@ -107,7 +215,10 @@ function connect() {
   let everConnected = false;
   client.on('connect', async () => {
     everConnected = true;
-    client.subscribe(topic, { qos: 1 });
+    histReady = false;
+    client.subscribe([topic, histTopic], { qos: 1 });
+    clearTimeout(histTimer);
+    histTimer = setTimeout(() => { histReady = true; queuePublishHistory(); }, 1800);
     updateOnline();
     if (!joined) { joined = true; publish({ t: 'join', id: myId, name: myName, ts: Date.now() }); }
     publish({ t: 'presence', id: myId, name: myName, ts: Date.now() });
@@ -119,8 +230,15 @@ function connect() {
   });
   client.on('message', async (tp, payload) => {
     let m; try { m = await decrypt(payload.toString()); } catch { return; }
-    if (m.id === myId) return;
-    if (m.t === 'msg') { peers.set(m.id, { name: m.name, ts: Date.now() }); addMsg(m); updateOnline(); }
+    if (m.id === myId && m.t !== 'hist') return;
+    if (m.t === 'msg') { peers.set(m.id, { name: m.name, ts: Date.now() }); addMsg(m); updateOnline(); queuePublishHistory(); }
+    else if (m.t === 'hist') { histReady = true; clearTimeout(histTimer); if (Array.isArray(m.msgs)) await mergeRemoteHistory(m.msgs); }
+    else if (m.t === 'fchunk') { if (m.id !== myId) await onFileChunk(m); }
+    else if (m.t === 'filereq') {
+      const meta = loadHistory().find(x => x.mid === m.mid);
+      const blob = meta ? await blobGet(m.mid) : null;
+      if (meta && blob) sendFileChunks(meta, blob);
+    }
     else if (m.t === 'presence') { peers.set(m.id, { name: m.name, ts: Date.now() }); updateOnline(); }
     else if (m.t === 'join') {
       peers.set(m.id, { name: m.name, ts: Date.now() });
@@ -146,13 +264,15 @@ async function enterRoom(code, created) {
   if (roomCode.length < 6) { toast('កូដក្រុមមិនត្រឹមត្រូវ'); return; }
   cryptoKey = await makeKey(roomCode);
   topic = 'neangchat/v1/' + (await sha256hex('neangchat-topic:' + roomCode)).slice(0, 32);
+  histTopic = topic + '/hist';
+  localStorage.setItem('gc_last_room', roomCode);
+  localStorage.setItem('gc_autojoin', '1');
   history.replaceState(null, '', '?room=' + roomCode);
   $('home').hidden = true; $('chat').hidden = false;
   $('roomTitle').textContent = '💬 ក្រុម ' + roomCode;
   $('roomCode').textContent = roomCode;
   $('invite').hidden = !created;
-  $('msgs').innerHTML = '';
-  loadHistory().forEach(m => addMsg(m, false));
+  renderHistory();
   addSystem(created ? 'ក្រុមថ្មីរួចរាល់ 🎉 អញ្ជើញមិត្តដោយ link ឬកូដខាងលើ'
                     : 'បានចូលក្រុម ' + roomCode);
   connect();
@@ -162,10 +282,46 @@ async function enterRoom(code, created) {
 async function send() {
   const text = $('input').value.trim(); if (!text) return;
   $('input').value = '';
-  const m = { t: 'msg', id: myId, name: myName, text, ts: Date.now() };
-  addMsg(m);
+  const m = { t: 'msg', mid: myId + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+              id: myId, name: myName, text, ts: Date.now() };
+  addMsg(m); queuePublishHistory();
   if (!client || !client.connected) { toast('មិនទាន់ភ្ជាប់ទេ — សារមិនទាន់បានផ្ញើ'); return; }
   publish(m);
+}
+async function compressImage(file) {
+  try {
+    const bmp = await createImageBitmap(file);
+    let scale = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+    for (let q = 0.82; q >= 0.45; q -= 0.12) {
+      const c = document.createElement('canvas');
+      c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', q));
+      if (blob && (blob.size <= 320000 || q < 0.5)) return blob;
+      scale *= 0.8;
+    }
+  } catch {}
+  return file.size <= 2097152 ? file : null;
+}
+async function sendAttachment(file) {
+  if (!file) return;
+  if (!client || !client.connected) { toast('មិនទាន់ភ្ជាប់ទេ — រង់ចាំបន្តិច'); return; }
+  const isImg = file.type.startsWith('image/');
+  let blob = file, fname = file.name || (isImg ? 'photo.jpg' : 'file');
+  if (isImg) {
+    blob = await compressImage(file);
+    if (!blob) { toast('រូបធំពេក'); return; }
+    if (blob !== file) fname = fname.replace(/\.[^.]+$/, '') + '.jpg';
+  } else if (file.size > 2097152) { toast('ឯកសារធំពេក — កំណត់ 2 MB'); return; }
+  const m = { t: 'msg', kind: isImg ? 'img' : 'file',
+              mid: myId + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+              id: myId, name: myName, fname, mime: blob.type, size: blob.size, ts: Date.now() };
+  await blobPut(m.mid, blob);
+  addMsg(m); queuePublishHistory();
+  await publish(m);
+  toast('កំពុងផ្ញើ ' + fname + '…');
+  await sendFileChunks(m, blob);
+  toast('បានផ្ញើ ✓');
 }
 async function copyText(t, okMsg) {
   try { await navigator.clipboard.writeText(t); toast(okMsg); }
@@ -177,6 +333,8 @@ $('btnCreate').onclick = () => enterRoom(newCode(), true);
 $('btnJoin').onclick = () => enterRoom($('code').value, false);
 $('code').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnJoin').click(); });
 $('btnSend').onclick = send;
+$('btnAttach').onclick = () => $('fileInput').click();
+$('fileInput').addEventListener('change', e => { sendAttachment(e.target.files[0]); e.target.value = ''; });
 $('input').addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
 document.querySelectorAll('#emojis button').forEach(b =>
   b.onclick = () => { $('input').value += b.textContent; $('input').focus(); });
@@ -188,6 +346,7 @@ $('btnShare').onclick = async () => {
   else copyText(roomLink(), 'បានចម្លង link ✓');
 };
 $('btnLeave').onclick = async () => {
+  localStorage.setItem('gc_autojoin', '0');
   await publish({ t: 'leave', id: myId, name: myName, ts: Date.now() });
   clearInterval(presenceTimer);
   if (client) client.end(true);
@@ -199,10 +358,19 @@ window.addEventListener('beforeunload', () => {
 
 /* ---------- start ---------- */
 $('name').value = localStorage.getItem('gc_name') || '';
+const lastRoom = localStorage.getItem('gc_last_room') || '';
+if (lastRoom) {
+  $('code').value = lastRoom;
+  const b = $('btnLast');
+  if (b) { b.hidden = false; b.textContent = '↩ ចូលក្រុមចុងក្រោយ ' + lastRoom;
+           b.onclick = () => enterRoom(lastRoom, false); }
+}
 const qRoom = new URLSearchParams(location.search).get('room');
 if (qRoom) {
   $('code').value = qRoom.toUpperCase();
   if ($('name').value.trim()) enterRoom(qRoom, false);
   else toast('ដាក់ឈ្មោះ រួចចុច «ចូលក្រុម»');
+} else if (lastRoom && localStorage.getItem('gc_autojoin') === '1' && $('name').value.trim()) {
+  enterRoom(lastRoom, false);   // reopening the app returns to the last group
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js?v=3').catch(() => {});
