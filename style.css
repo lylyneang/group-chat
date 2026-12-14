@@ -66,3 +66,12 @@ background:#000d;color:#fff;padding:11px 20px;border-radius:999px;font-size:15px
 .filecard{color:inherit;font-weight:700;text-decoration:underline;word-break:break-all}
 .attach{min-width:140px}
 footer .iconbtn{flex:none}
+#waiting{position:fixed;inset:0;background:#0b1220;z-index:20;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center}
+#waiting[hidden]{display:none}
+#ownerPanel{background:#13203a;border-bottom:1px solid #2a3d63;padding:10px 14px;max-height:45vh;overflow:auto}
+#ownerPanel[hidden]{display:none}
+#ownerPanel .row{display:flex;align-items:center;gap:8px;padding:6px 0}
+#ownerPanel .row span{flex:1}
+#ownerPanel button{padding:6px 12px;border-radius:8px;border:0;font-weight:700}
+#ownerPanel .ok{background:#1f9d55;color:#fff}
+#ownerPanel .no{background:#c0392b;color:#fff}
